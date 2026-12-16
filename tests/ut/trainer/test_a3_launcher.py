@@ -209,14 +209,28 @@ class TestA3Launcher(unittest.TestCase):
         for tp, rtp in ((1, 1), (2, 4), (4, 2), (8, 1)):
             with self.subTest(tp=tp, rtp=rtp):
                 config = load_config("examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml", [])
-                args = argparse.Namespace(train_tp=tp, rollout_tp=rtp, steps=2, prompts=8, ep=None)
+                args = argparse.Namespace(train_tp=tp, rollout_tp=rtp, steps=2, prompts=8, ep=None,
+                                          no_collect_log_probs=False)
                 validate_parallel.configure(config, args, Path("run"))
+                self.assertTrue(config["rollout"]["collect_log_probs"])
                 train = config["train"]
                 mesh = train["accelerator"]
                 self.assertEqual(mesh["dp_shard"] * tp, 8)
                 self.assertEqual(mesh["ep"], 4 if tp > 1 else 1)
                 self.assertEqual(config["rollout"]["vllm"]["data_parallel_size"] * rtp, 8)
                 self.assertEqual(train["response_mini_batch_size"] * mesh["dp_shard"], 32)
+
+    def test_actor_only_log_probs(self):
+        config = load_config("examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml", [])
+        args = argparse.Namespace(train_tp=1, rollout_tp=2, steps=2, prompts=8, ep=None,
+                                  no_collect_log_probs=True)
+        validate_parallel.configure(config, args, Path("run"))
+        self.assertFalse(config["rollout"]["collect_log_probs"])
+        self.assertEqual(config["train"]["old_log_prob_source"], "actor")
+        self.assertEqual(config["rollout"]["vllm"]["data_parallel_size"], 4)
+        config["train"]["old_log_prob_source"] = "rollout"
+        with self.assertRaisesRegex(ValueError, "requires train.old_log_prob_source=actor"):
+            validate_parallel.configure(config, args, Path("run"))
 
     def test_background_log_and_arguments(self):
         locking = Mock(LOCK_EX=2, LOCK_NB=4)

@@ -49,6 +49,10 @@ def configure(config: dict, args: argparse.Namespace, run: Path) -> None:
     rollout = config["rollout"]
     rollout["vllm"].update(model_path=model + "-vllm", port=19501, data_parallel_size=rdp, tensor_parallel_size=rtp)
     train = config["train"]
+    if args.no_collect_log_probs:
+        if train.get("old_log_prob_source") != "actor":
+            raise ValueError("--no-collect-log-probs requires train.old_log_prob_source=actor")
+        rollout["collect_log_probs"] = False
     train.update(max_steps=int(args.steps), prompt_batch_size=local,
                  response_mini_batch_size=local * rollout["num_return_sequences"])
     train["accelerator"].update(tp=tp, dp_shard=dp, ep=ep, edp_shard=8 // ep if ep > 1 else 1)
@@ -57,6 +61,8 @@ def configure(config: dict, args: argparse.Namespace, run: Path) -> None:
     config["logging"]["log_samples"] = 0
     config["logging"]["wandb"]["directory"] = str(run / "wandb")
     print(f"[V41] train DP{dp} TP{tp} EP{ep}, rollout DP{rdp} TP{rtp}, prompts={args.prompts}", flush=True)
+    print(f"[V41] collect_log_probs={rollout.get('collect_log_probs', True)} "
+          f"old_log_prob_source={train.get('old_log_prob_source', 'rollout')}", flush=True)
 
 
 def _write_config(args: argparse.Namespace, run: Path) -> None:
@@ -159,6 +165,8 @@ def main() -> int:
     for flag in ("train-tp", "rollout-tp", "ep"):
         parser.add_argument("--" + flag, type=int, choices=(1, 2, 4, 8), default=None if flag == "ep" else 1)
     parser.add_argument("--prompts", type=int, default=8)
+    parser.add_argument("--no-collect-log-probs", action="store_true",
+                        help="Skip vLLM token logprobs for an actor-scored pipeline comparison only.")
     parser.add_argument("--background", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
