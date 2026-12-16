@@ -75,11 +75,13 @@ class TestA3Launcher(unittest.TestCase):
         init = Mock()
         runtime = dict(runtime_environment=lambda _: {"PYTHONPATH": "repo"}, initialize=init,
                        source_fingerprint=lambda _: "digest")
-        args = argparse.Namespace(preflight=False, reload=False)
+        args = argparse.Namespace(preflight=False, reload=False, prepare_ops=False)
         with tempfile.TemporaryDirectory() as tmp, patch("os.chdir"), patch("socket.socket"), \
                 patch("runpy.run_path", return_value=runtime), patch("subprocess.run") as run, \
                 patch("subprocess.call", return_value=0) as call:
-            self.assertEqual(validate_parallel._launch(args, Path(tmp), 12), 0)
+            first = Path(tmp) / "first"
+            first.mkdir()
+            self.assertEqual(validate_parallel._launch(args, first, 12), 0)
             init.assert_not_called()
             config, stage, verify = run.call_args_list
             self.assertEqual(config.args[0][2], "_config")
@@ -91,12 +93,41 @@ class TestA3Launcher(unittest.TestCase):
             self.assertEqual(verify.kwargs["env"]["PYTHONPATH"], expected)
             self.assertEqual(call.call_args.kwargs["env"]["PYTHONPATH"], expected)
             self.assertFalse(Path(private).exists())
+            cache = Path(tmp) / "torch_extensions"
+            self.assertEqual(call.call_args.kwargs["env"]["TORCH_EXTENSIONS_DIR"], str(cache))
+            (cache / "cached.so").touch()
             call.reset_mock()
+            args.prepare_ops = True
+            second = Path(tmp) / "second"
+            second.mkdir()
+            self.assertEqual(validate_parallel._launch(args, second, 12), 0)
+            self.assertEqual(run.call_args.args[0][-2:], ["prepare", private])
+            self.assertEqual(run.call_args.kwargs["env"]["TORCH_EXTENSIONS_DIR"], str(cache))
+            self.assertTrue((cache / "cached.so").exists())
+            call.assert_not_called()
+            args.prepare_ops = False
             run.side_effect = [None, None, RuntimeError("verification failed")]
             with self.assertRaisesRegex(RuntimeError, "verification failed"):
-                validate_parallel._launch(args, Path(tmp), 12)
+                validate_parallel._launch(args, second, 12)
             call.assert_not_called()
-            self.assertFalse(list(Path(tmp).glob("deps-*")))
+            self.assertFalse(Path(private).exists())
+
+    def test_native_builder_discovery(self):
+        class OpBuilder:
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cann_ops_transformer"
+            root.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "Cannot find CANN builders"):
+                a3_runtime._builders(root, OpBuilder)
+            (root / "mhc_post.py").write_text("from builder import OpBuilder")
+            module = argparse.Namespace()
+            for name in a3_runtime._EXTENSIONS:
+                setattr(module, name, type(name, (OpBuilder,), {"name": name}))
+            with patch.object(a3_runtime.importlib, "import_module", return_value=module):
+                builders = a3_runtime._builders(root, OpBuilder)
+            self.assertEqual(set(builders), set(a3_runtime._EXTENSIONS))
 
     def test_template(self):
         with tempfile.TemporaryDirectory() as tmp:

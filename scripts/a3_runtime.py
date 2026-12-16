@@ -13,8 +13,11 @@
 # limitations under the License.
 # ============================================================================
 """Prepare and verify private A3 runtime files inside a single validation run."""
+import importlib
 import importlib.metadata
 import importlib.util
+import inspect
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -27,6 +30,8 @@ else:
 
 
 _VENDOR = Path("_cann_ops_custom/vendors/custom_transformer/op_impl/ai_core/tbe")
+_EXTENSIONS = ("block_sparse_attention", "npu_all_gather_quant_matmul", "apply_rotary_pos_emb",
+               "apply_rotary_pos_emb_grad", "inplace_partial_rotary_mul", "mhc_post", "mhc_post_backward")
 
 
 def _package(name: str) -> Path:
@@ -82,6 +87,50 @@ def _plugin_metadata(dest: Path, repo: Path) -> None:
     (metadata / "entry_points.txt").write_text(f"[vllm.general_plugins]\nhyper_rl = {hook}\n")
 
 
+def _builders(root: Path, base: type) -> dict:
+    """Find native builders by extension name without assuming class names in the installed CANN release."""
+    builders = {}
+    stems = tuple(name.removeprefix("npu_") for name in _EXTENSIONS)
+    for file in sorted(root.rglob("*.py")):
+        if "op_builder" not in file.relative_to(root).parts and not any(stem in file.stem for stem in stems):
+            continue
+        source = file.read_text(encoding="utf-8")
+        if "OpBuilder" not in source or not any(stem in source or stem in file.stem for stem in stems):
+            continue
+        module = importlib.import_module(".".join(file.relative_to(root.parent).with_suffix("").parts))
+        for cls in tuple(vars(module).values()):
+            if not inspect.isclass(cls) or cls is base or not issubclass(cls, base) or inspect.isabstract(cls):
+                continue
+            try:
+                inspect.signature(cls).bind()
+            except TypeError:
+                continue
+            builder = cls()
+            if builder.name in _EXTENSIONS:
+                builders[builder.name] = builder
+        if len(builders) == len(_EXTENSIONS):
+            break
+    missing = sorted(set(_EXTENSIONS) - builders.keys())
+    if missing:
+        raise RuntimeError(f"Cannot find CANN builders for {missing} under {root}")
+    return builders
+
+
+def _prepare_ops() -> None:
+    """Use the installed builders and their normal Ninja dependency checks before torchrun."""
+    from cann_ops_transformer.op_builder.builder import OpBuilder
+
+    cache = Path(os.environ["TORCH_EXTENSIONS_DIR"])
+    builders = _builders(_package("cann_ops_transformer"), OpBuilder)
+    print(f"[V41] preparing {len(builders)} CANN extensions under {cache}", flush=True)
+    for name in _EXTENSIONS:
+        output = cache / name / (name + ".so")
+        previous = output.stat().st_mtime_ns if output.is_file() else None
+        builders[name].load(verbose=True)
+        action = "reused" if output.stat().st_mtime_ns == previous else "built"
+        print(f"[V41] {action} {output}", flush=True)
+
+
 def _verify(dest: Path, repo: Path) -> None:
     # Import only in the verification process after its module search path has been set.
     import torch
@@ -113,7 +162,9 @@ if __name__ == "__main__":
     if mode == "stage":
         _stage_packages(private, runpy.run_path("/home/rl/validate.py"))
         _plugin_metadata(private, checkout)
-    elif mode == "verify":
+    elif mode in ("verify", "prepare"):
         _verify(private, checkout)
+        if mode == "prepare":
+            _prepare_ops()
     else:
         raise ValueError(mode)

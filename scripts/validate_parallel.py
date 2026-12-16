@@ -18,10 +18,12 @@ python -S /repo/scripts/validate_parallel.py 2 --train-tp 2 --rollout-tp 4 --bac
 python -S /repo/scripts/validate_parallel.py log
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -89,6 +91,17 @@ def _cann_pythonpath() -> str:
     return os.pathsep.join(path for path in paths.split(os.pathsep) if path)
 
 
+@contextmanager
+def _private_packages(parent: Path):
+    """Keep compiler include paths stable under the existing exclusive validation lock."""
+    private = parent / "a3-packages"
+    private.mkdir(mode=0o700)
+    try:
+        yield str(private)
+    finally:
+        shutil.rmtree(private)
+
+
 def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
     os.chdir(REPO)
     runtime = runpy.run_path(str(ROOT / "validate.py"))
@@ -98,22 +111,31 @@ def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
     subprocess.run([sys.executable, str(SCRIPT), "_config", str(run), *sys.argv[3:]], env=probe, check=True)
     if args.preflight:
         return 0
-    for port in (62599, 19501):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", port))
+    if not args.prepare_ops:
+        for port in (62599, 19501):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", port))
     fingerprint = runtime["source_fingerprint"](REPO)
     worker = ROOT / ("reload.py" if args.reload else "validate.py")
     command = [sys.executable, "-u", "-m", "torch.distributed.run", "--nnodes=1", "--nproc_per_node=8",
                "--master_addr=127.0.0.1", "--master_port=62599", str(worker), "_worker", str(REPO),
                str(run / "train.yaml")]
-    (run / "launch.json").write_text(json.dumps({"command": command, "source_sha256": fingerprint}, indent=2))
     helper = str(REPO / "scripts/a3_runtime.py")
-    with tempfile.TemporaryDirectory(prefix="deps-", dir=run) as private:
+    cache = run.parent / "torch_extensions"
+    if cache.is_symlink():
+        raise ValueError("Extension cache must stay inside the validation directory")
+    cache.mkdir(mode=0o700, exist_ok=True)
+    env["TORCH_EXTENSIONS_DIR"] = str(cache)
+    with _private_packages(run.parent) as private:
         subprocess.run([sys.executable, helper, "stage", private], env=probe, check=True)
         paths = (private, env["PYTHONPATH"], _cann_pythonpath())
         env["PYTHONPATH"] = os.pathsep.join(path for path in paths if path)
         env["XDG_CACHE_HOME"] = str(Path(private) / "cache")
-        subprocess.run([sys.executable, helper, "verify", private], env=env, check=True)
+        mode = "prepare" if args.prepare_ops else "verify"
+        subprocess.run([sys.executable, helper, mode, private], env=env, check=True)
+        if args.prepare_ops:
+            return 0
+        (run / "launch.json").write_text(json.dumps({"command": command, "source_sha256": fingerprint}, indent=2))
         return subprocess.call(command, env=env, pass_fds=(lock,))
 
 
@@ -170,6 +192,8 @@ def main() -> int:
     parser.add_argument("--background", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--prepare-ops", action="store_true",
+                      help="Build the seven observed V4.1 CANN extensions once without launching training.")
     mode.add_argument("--reload", action="store_true")
     args = parser.parse_args(sys.argv[3:] if internal else sys.argv[1:])
     if args.steps < 1:
