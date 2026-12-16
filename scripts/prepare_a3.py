@@ -15,7 +15,7 @@
 """Stage an isolated A3 workspace from a local AscendJob template and validation assets.
 
 Run on the HPFS host: python3 scripts/prepare_a3.py /path/to/job.json --name new-job
-Only output/a3 inside this checkout is created. No cluster operations are performed.
+Only output/a3-shared inside this checkout is created. Models and data are mounted read-only.
 """
 import argparse
 import ast
@@ -24,11 +24,12 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+from typing import Optional
 
 
 SYSTEM = {"/etc/localtime", "/etc/ascend_install.info", "/usr/local/Ascend/driver",
           "/usr/local/dcmi", "/usr/local/bin/npu-smi"}
-MODEL = "models/DeepSeek/DeepSeek-V41-tiny-4L-4E"
+MODEL = "DeepSeek-V41-tiny-4L-4E"
 
 
 def configure(job: dict, name: str, repo: Path) -> Path:
@@ -58,7 +59,7 @@ def configure(job: dict, name: str, repo: Path) -> Path:
         if set(volume) != {"name", expected}:
             raise ValueError(f"Expected only {expected} for {path}")
     source = Path(volumes[mounts["/home/rl"]["name"]]["hostPath"]["path"]).resolve()
-    for path, host in (("/repo", repo), ("/home/rl", repo / "output/a3/runtime")):
+    for path, host in (("/repo", repo), ("/home/rl", repo / "output/a3-shared/runtime")):
         mounts[path]["readOnly"] = path == "/repo"
         volumes[mounts[path]["name"]]["hostPath"] = {"path": str(host), "type": "Directory"}
     container["workingDir"] = "/repo"
@@ -66,8 +67,35 @@ def configure(job: dict, name: str, repo: Path) -> Path:
     return source
 
 
+def _locate(root: Path, required: tuple) -> Path:
+    """Find a single directory containing the requested colocated artifacts."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"Shared directory missing: {root}")
+    first = Path(required[0])
+    candidates = (p.parents[len(first.parts) - 1] for p in root.rglob(str(first)))
+    matches = [parent for parent in candidates if all((parent / name).is_file() for name in required)]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one directory containing {required} under {root}, found {matches}. "
+                         "Specify --model-root and --dataset-root explicitly.")
+    return matches[0]
+
+
+def mount_assets(job: dict, models: Path, datasets: Path) -> None:
+    """Keep existing in-container paths for the tokenizer and Engram assets."""
+    spec = job["spec"]["replicaSpecs"]["Master"]["template"]["spec"]
+    model_dir = _locate(models, (MODEL + "-hf/config.json", MODEL + "-vllm/config.json"))
+    data_dir = _locate(datasets, ("train.parquet", "test.parquet"))
+    for name, host, path in (("shared-v41", model_dir, "/home/rl/models/DeepSeek"),
+                             ("shared-gsm8k", data_dir, "/home/rl/datasets/gsm8k-6400-500")):
+        if any(volume["name"] == name for volume in spec["volumes"]):
+            raise ValueError(f"Duplicate volume name {name}")
+        spec["volumes"].append({"name": name, "hostPath": {"path": str(host.absolute()), "type": "Directory"}})
+        spec["containers"][0]["volumeMounts"].append({"name": name, "mountPath": path, "readOnly": True})
+        print(f"Read-only: {host} -> {path}")
+
+
 def stage(source: Path, target: Path) -> None:
-    """Copy the checkpoints, tokenizer assets, data, Python patches and required HcPre artifacts."""
+    """Copy only Python patches and required HcPre artifacts."""
     launcher = (source / "validate.py").read_text(encoding="utf-8")
     tree = ast.parse(launcher)
     assignments = {node.targets[0].id: node.value for node in tree.body if isinstance(node, ast.Assign)
@@ -77,15 +105,10 @@ def stage(source: Path, target: Path) -> None:
             and isinstance(stage_expr.left, ast.Name) and stage_expr.left.id == "ROOT"):
         raise ValueError("Unknown validation STAGE layout")
     hcpre = Path(ast.literal_eval(stage_expr.right))
-    paths = [Path(MODEL + suffix) for suffix in ("-hf", "-vllm")]
-    if (source / MODEL).is_dir():
-        paths.append(Path(MODEL))
-    paths += [Path("datasets/gsm8k-6400-500") / (split + ".parquet") for split in ("train", "test")]
-    paths += [hcpre / item for item in ast.literal_eval(assignments["ITEMS"])]
+    paths = [hcpre / item for item in ast.literal_eval(assignments["ITEMS"])]
     experiment = Path("experiments/dsv41_tiny")
     paths += [file.relative_to(source) for file in (source / experiment).glob("*.py")]
-    for required in [experiment / "patch_topk_softplus_sqrt.py", experiment / "sitecustomize.py",
-                     paths[0] / "config.json", paths[1] / "config.json"]:
+    for required in [experiment / "patch_topk_softplus_sqrt.py", experiment / "sitecustomize.py"]:
         if not (source / required).is_file():
             raise FileNotFoundError(source / required)
     target.mkdir()
@@ -107,15 +130,17 @@ def stage(source: Path, target: Path) -> None:
     (target / "reload.py").write_text(reload_code, encoding="utf-8")
 
 
-def prepare(template: Path, name: str, repo: Path) -> Path:
-    """Publish a complete local copy atomically, refusing to overwrite an existing workspace."""
+def prepare(template: Path, name: str, repo: Path, model_root: Optional[Path] = None,
+            dataset_root: Optional[Path] = None) -> Path:
+    """Publish an isolated runtime without copying the shared model or dataset."""
     job = json.loads(template.read_text(encoding="utf-8"))
     source = configure(job, name, repo)
+    mount_assets(job, model_root or repo.parent / "model", dataset_root or repo.parent / "dataset")
     output = repo / "output"
-    if output.is_symlink() or (output / "a3").is_symlink():
+    if output.is_symlink() or (output / "a3-shared").is_symlink():
         raise ValueError("Output must stay inside this checkout")
     output.mkdir(exist_ok=True)
-    final = output / "a3"
+    final = output / "a3-shared"
     if final.exists():
         raise FileExistsError(f"Already prepared: {final}. Reuse the existing manifest.")
     with tempfile.TemporaryDirectory(dir=output) as tmp:
@@ -131,5 +156,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("template", type=Path)
     parser.add_argument("--name", required=True)
+    parser.add_argument("--model-root", type=Path)
+    parser.add_argument("--dataset-root", type=Path)
     args = parser.parse_args()
-    print(prepare(args.template, args.name, Path(__file__).resolve().parents[1]))
+    print(prepare(args.template, args.name, Path(__file__).resolve().parents[1], args.model_root, args.dataset_root))

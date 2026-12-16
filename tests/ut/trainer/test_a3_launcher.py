@@ -50,7 +50,7 @@ class TestA3Launcher(unittest.TestCase):
             pod = job["spec"]["replicaSpecs"]["Master"]["template"]["spec"]
             volumes = {v["name"]: v for v in pod["volumes"]}
             mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
-            for target, host in (("/repo", repo), ("/home/rl", repo / "output/a3/runtime")):
+            for target, host in (("/repo", repo), ("/home/rl", repo / "output/a3-shared/runtime")):
                 mount = mounts[target]
                 self.assertEqual(volumes[mount["name"]]["hostPath"]["path"], str(host))
                 self.assertEqual(mount["readOnly"], target == "/repo")
@@ -66,11 +66,46 @@ class TestA3Launcher(unittest.TestCase):
                 prepare_a3.prepare(template, "original", repo)
             with self.assertRaises(FileNotFoundError):
                 prepare_a3.prepare(template, "parallel", repo)
-            self.assertFalse((repo / "output/a3").exists())
+            self.assertFalse((repo / "output/a3-shared").exists())
             self.assertEqual(json.loads(template.read_text()), job)
             job["spec"]["replicaSpecs"]["Master"]["template"]["spec"]["volumes"][0]["hostPath"] = {"path": "/"}
             with self.assertRaises(ValueError):
                 prepare_a3.configure(job, "parallel", repo)
+
+    def test_read_only_shared_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo = base / "repo"
+            source = base / "original"
+            repo.mkdir()
+            source.mkdir()
+            template = source / "job.json"
+            template.write_text(json.dumps(_template(source)))
+            models = base / "model/DeepSeek"
+            data = base / "dataset/gsm8k-6400-500"
+            for suffix in ("-hf", "-vllm"):
+                path = models / (prepare_a3.MODEL + suffix)
+                path.mkdir(parents=True)
+                (path / "config.json").write_text("{}")
+            data.mkdir(parents=True)
+            for split in ("train", "test"):
+                (data / (split + ".parquet")).touch()
+            experiment = source / "experiments/dsv41_tiny"
+            experiment.mkdir(parents=True)
+            for module in ("patch_topk_softplus_sqrt", "sitecustomize"):
+                (experiment / (module + ".py")).touch()
+            (source / "validate.py").write_text(
+                'STAGE = ROOT / "tmp"\nITEMS = ()\nentry = selected / "scripts/train_rl.py"\n')
+            manifest = prepare_a3.prepare(template, "parallel", repo)
+            pod = json.loads(manifest.read_text())["spec"]["replicaSpecs"]["Master"]["template"]["spec"]
+            volumes = {v["name"]: v for v in pod["volumes"]}
+            mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+            for target, host in (("/home/rl/models/DeepSeek", models), ("/home/rl/datasets/gsm8k-6400-500", data)):
+                mount = mounts[target]
+                self.assertTrue(mount["readOnly"])
+                self.assertEqual(volumes[mount["name"]]["hostPath"]["path"], str(host))
+            for folder in ("models", "datasets"):
+                self.assertFalse((manifest.parent / "runtime" / folder).exists())
 
     def test_topologies(self):
         for tp, rtp in ((1, 1), (2, 4), (4, 2), (8, 1)):
