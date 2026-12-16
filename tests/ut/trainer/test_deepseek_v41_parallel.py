@@ -1,0 +1,111 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""CPU checks for independent V4.1 meshes and single-document TP alignment."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from hyper_rl.config.deepseek_v41 import validate_v41_parallel
+from hyper_rl.config.loader import load_config
+from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward
+
+
+class TestV41Parallel(unittest.TestCase):
+    """Exercise the shipped recipe with local checkpoint metadata."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.model = dict(num_hidden_layers=4, n_routed_experts=4, num_experts_per_tok=2,
+                          num_attention_heads=16, o_groups=8, index_n_heads=8)
+        (self.root / "config.json").write_text(json.dumps(self.model), encoding="utf-8")
+        self.config = load_config("examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml", [
+            "--train.accelerator.ep=4", "--train.accelerator.edp_shard=2",
+        ])
+        self.mesh = self.config["train"]["accelerator"]
+        self.vllm = self.config["rollout"]["vllm"]
+        self.vllm["model_path"] = str(self.root)
+
+    def test_independent_degrees(self):
+        for trainer in (1, 2, 4, 8):
+            for rollout in (1, 2, 4, 8):
+                with self.subTest(trainer=trainer, rollout=rollout):
+                    self.mesh.update(tp=trainer, dp_shard=8 // trainer)
+                    self.vllm.update(tensor_parallel_size=rollout, data_parallel_size=8 // rollout)
+                    validate_v41_parallel(self.config, str(self.root))
+
+    def test_fused_experts_and_heads(self):
+        self.mesh.update(tp=2, ep=1)
+        with self.assertRaisesRegex(ValueError, "ep>1"):
+            validate_v41_parallel(self.config, str(self.root))
+        self.mesh.update(tp=1, ep=1, dp_shard=6, edp_shard=1)
+        self.vllm.update(tensor_parallel_size=3, data_parallel_size=2)
+        with self.assertRaisesRegex(ValueError, "rollout TP=3"):
+            validate_v41_parallel(self.config, str(self.root))
+
+    def test_topology_and_router_constraints(self):
+        self.mesh.update(dp_shard=4)
+        with self.assertRaisesRegex(ValueError, "DP.*TP must match"):
+            validate_v41_parallel(self.config, str(self.root))
+        self.mesh.update(dp_shard=8, edp_shard=4)
+        with self.assertRaisesRegex(ValueError, "must divide training world"):
+            validate_v41_parallel(self.config, str(self.root))
+        self.mesh.update(edp_shard=2)
+        self.model.update(num_experts_per_tok=6)
+        (self.root / "config.json").write_text(json.dumps(self.model), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "num_experts_per_tok"):
+            validate_v41_parallel(self.config, str(self.root))
+
+    def test_mismatched_models(self):
+        path = self.root / "rollout"
+        path.mkdir()
+        text = dict(self.model, num_hidden_layers=5)
+        (path / "config.json").write_text(json.dumps({"text_config": text}), encoding="utf-8")
+        self.vllm["model_path"] = str(path)
+        with self.assertRaisesRegex(ValueError, "num_hidden_layers mismatch"):
+            validate_v41_parallel(self.config, str(self.root))
+
+    def test_packed_alignment_and_backward(self):
+        model = torch.nn.Module()
+        model.model = torch.nn.Embedding(10, 3)
+        model.config = SimpleNamespace(model_type="deepseek_v4", architectures=["DeepseekV41ForCausalLM"],
+                                       pad_token_id=0)
+        calls = {}
+
+        def forward(**kwargs):
+            calls.update(kwargs)
+            return {"logits": model.model(kwargs["input_ids"])}
+
+        model.forward = forward
+        bind_dense_batch_forward(model, sequence_multiple=4)
+        ids = torch.tensor([[0, 1, 2, 3]])
+        result = model(input_ids=ids, attention_mask=ids.ne(0), position_ids=torch.arange(4)[None])["logits"]
+        self.assertEqual(calls["input_ids"].tolist(), [[1, 2, 3, 0]])
+        self.assertEqual(calls["position_ids"].tolist(), [[1, 2, 3, 4]])
+        self.assertEqual(calls["router_token_mask"].tolist(), [[True, True, True, False]])
+        torch.testing.assert_close(result[:, 1:], model.model(ids[:, 1:]))
+        result.sum().backward()
+        self.assertEqual(model.model.weight.grad[0].abs().sum().item(), 0)
+        short = ids[:, 1:]
+        compact = model(input_ids=short, attention_mask=short.ne(0))["logits"]
+        torch.testing.assert_close(compact, model.model(short))
+        self.assertEqual(calls["position_ids"].tolist(), [[0, 1, 2, 3]])
+        with self.assertRaisesRegex(ValueError, "one document"):
+            model(input_ids=ids.repeat(2, 1), attention_mask=ids.ne(0).repeat(2, 1))

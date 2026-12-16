@@ -472,10 +472,13 @@ def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> set[str]
             expected.add(name.replace(".gate.e_score_correction_bias", ".gate.bias"))
             continue
         expected.add(name)
-    number_of_experts = int(
-        getattr(worker.model_config.hf_config, "n_routed_experts", 0)
-        or 0
-    )
+    hf_config = worker.model_config.hf_config
+    text = getattr(hf_config, "text_config", None)
+    nested_count = (text.get("n_routed_experts") if isinstance(text, Mapping)
+                    else getattr(text, "n_routed_experts", None))
+    number_of_experts = int(nested_count or getattr(hf_config, "n_routed_experts", 0) or 0)
+    if fused_expert_prefixes and not number_of_experts:
+        raise RuntimeError("DeepSeek-V4.1 fused experts require n_routed_experts in the rollout config")
     if not fused_expert_prefixes and number_of_experts:
         raise RuntimeError("DeepSeek-V4.1 rollout has no fused expert storage")
     for prefix in fused_expert_prefixes:

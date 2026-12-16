@@ -120,6 +120,10 @@ train:
     dp_replicate: 1
     dp_shard: 8
     tp: 1
+    ep: 1
+    edp_shard: 1
+    sequence_parallel: false
+    loss_parallel: false
     cp: 1
     pp: 1
     reshard_after_forward: true

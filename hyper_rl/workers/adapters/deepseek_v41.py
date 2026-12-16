@@ -51,7 +51,7 @@ def _scatter_packed_logits(logits: torch.Tensor, sequences: torch.Tensor, attent
     return result
 
 
-def bind_dense_batch_forward(model: torch.nn.Module) -> torch.nn.Module:
+def bind_dense_batch_forward(model: torch.nn.Module, *, sequence_multiple: int = 1) -> torch.nn.Module:
     """Accept dense ``[batch, sequence]`` inputs on the packed V4.1 forward.
 
     Rows are flattened into one stream (right padding dropped) and the stream
@@ -91,7 +91,25 @@ def bind_dense_batch_forward(model: torch.nn.Module) -> torch.nn.Module:
                 use_cache=use_cache,
                 **kwargs,
             )
+        if input_ids.shape[0] != 1:
+            raise ValueError("DeepSeek packed RL requires one document per forward (micro_batch_size=1)")
         packed_ids, _ = _dense_rows_to_packed(input_ids, attention_mask)
+        valid = packed_ids.shape[1]
+        # TP-extend-EP splits tokens even without dense sequence parallelism.
+        # Align after compaction, keeping all synthetic tokens strictly causal and trailing.
+        padding = (-valid) % sequence_multiple
+        if position_ids is not None:
+            position_ids = position_ids.expand_as(input_ids)[attention_mask.bool()].unsqueeze(0)
+        if padding:
+            pad_id = getattr(model.config, "pad_token_id", None) or 0
+            packed_ids = torch.nn.functional.pad(packed_ids, (0, padding), value=pad_id)
+            offsets = torch.arange(packed_ids.shape[1], device=packed_ids.device).unsqueeze(0)
+            kwargs["router_token_mask"] = offsets < valid
+            if position_ids is None:
+                position_ids = offsets
+            else:
+                tail = position_ids[:, -1:] + offsets[:, :padding] + 1
+                position_ids = torch.cat((position_ids, tail), dim=1)
         outputs = original_forward(
             input_ids=packed_ids,
             attention_mask=None,
@@ -100,10 +118,14 @@ def bind_dense_batch_forward(model: torch.nn.Module) -> torch.nn.Module:
             **kwargs,
         )
         logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
-        if logits.shape[0] == 1 and logits.shape[1] != input_ids.shape[1]:
-            outputs["logits"] = _scatter_packed_logits(
-                logits, input_ids, attention_mask,
-            )
+        if logits.shape[:2] != packed_ids.shape:
+            raise RuntimeError(f"Expected complete DeepSeek logits for {packed_ids.shape}, got {logits.shape}")
+        if valid != input_ids.shape[1] or padding:
+            restored = _scatter_packed_logits(logits[:, :valid], input_ids, attention_mask)
+            if isinstance(outputs, dict):
+                outputs["logits"] = restored
+            else:
+                outputs.logits = restored
         return outputs
 
     model.forward = dense_forward

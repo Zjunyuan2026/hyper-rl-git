@@ -201,6 +201,9 @@ class SyncTrainer:
             next_step,
             int(batch["sample_indices"][0]),
         )
+        trace = self.resolved_config.get("model", {}).get("name") == "deepseek_v41" and dist.get_rank() == 0
+        if trace:
+            logger.info("[V41] step=%d stage=rollout", next_step)
         prompt_records, rollout = self._generate_training_rollout(batch, timings)
         stage_started = time.perf_counter()
         if self.reward_scorer is None:
@@ -223,6 +226,8 @@ class SyncTrainer:
             rollout = self.teacher_scorer.score(prompt_records, rollout)
             timings['teacher'] = time.perf_counter() - stage_started
         collect_diagnostics = next_step % self._log_steps == 0 or self._evaluation_due(next_step)
+        if trace:
+            logger.info("[V41] step=%d stage=log_probs", next_step)
         experience, diagnostic_metrics = self.targets.prepare(
             rollout,
             collect_diagnostics,
@@ -241,6 +246,8 @@ class SyncTrainer:
         # Detached inference targets no longer need the full role parameters.
         self.residency.release()
         stage_started = time.perf_counter()
+        if trace:
+            logger.info("[V41] step=%d stage=actor_update", next_step)
         actor_update = self.actor.update(experience)
         timings["update_actor"] = time.perf_counter() - stage_started
         if self.teacher_scorer is not None:
@@ -261,8 +268,12 @@ class SyncTrainer:
             critic_update = self.critic.update(experience)
             timings["update_critic"] = time.perf_counter() - stage_started
         stage_started = time.perf_counter()
+        if trace:
+            logger.info("[V41] step=%d stage=ipc_publish", next_step)
         self.publication.publish(next_step)
         timings["weight_sync"] = time.perf_counter() - stage_started
+        if trace:
+            logger.info("[V41] step=%d published=%d timings=%s", next_step, self.rollout_engine.policy_version, timings)
         if self.residency.offload_manager is not None:
             diagnostic_metrics.update(self.residency.metrics)
         timings["step"] = time.perf_counter() - step_started
