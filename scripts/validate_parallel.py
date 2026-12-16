@@ -69,6 +69,8 @@ def _write_config(args: argparse.Namespace, run: Path) -> None:
     configure(config, args, run)
     (run / "train.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     validate_v41_parallel(config, config["model"]["weights_path"])
+    assets = ROOT / "experiments/dsv41_tiny/engram_assets.json"
+    json.loads(assets.read_text(encoding="utf-8"))
     print("[V41] preflight passed", flush=True)
 
 

@@ -149,7 +149,14 @@ class TestA3Launcher(unittest.TestCase):
                 (experiment / (module + ".py")).touch()
             (source / "validate.py").write_text(
                 'STAGE = ROOT / "tmp"\nITEMS = ()\nentry = selected / "scripts/train_rl.py"\n')
+            with self.assertRaisesRegex(FileNotFoundError, "engram_assets.json"):
+                prepare_a3.prepare(template, "parallel", repo)
+            (experiment / "engram_assets.json").write_text('{"value": 42}')
+            (experiment / "unrelated.json").write_text("{}")
             manifest = prepare_a3.prepare(template, "parallel", repo)
+            staged = manifest.parent / "runtime/experiments/dsv41_tiny"
+            self.assertEqual((staged / "engram_assets.json").read_text(), '{"value": 42}')
+            self.assertFalse((staged / "unrelated.json").exists())
             pod = json.loads(manifest.read_text())["spec"]["replicaSpecs"]["Master"]["template"]["spec"]
             volumes = {v["name"]: v for v in pod["volumes"]}
             mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
@@ -170,6 +177,7 @@ class TestA3Launcher(unittest.TestCase):
             target = runtime / stage
             experiment = root / "experiments/dsv41_tiny"
             experiment.mkdir(parents=True)
+            (experiment / "engram_assets.json").write_text("{}")
             for module in ("patch_topk_softplus_sqrt", "sitecustomize"):
                 (experiment / (module + ".py")).touch()
             (root / "validate.py").write_text(

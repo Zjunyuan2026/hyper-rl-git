@@ -128,7 +128,7 @@ def _read_hcpre(assets: Path, target: Path, items: tuple) -> None:
 
 
 def stage(source: Path, target: Path, sudo_hcpre: bool = False) -> None:
-    """Copy only Python patches and required HcPre artifacts."""
+    """Copy Python patches, Engram assets and required HcPre artifacts."""
     launcher = (source / "validate.py").read_text(encoding="utf-8")
     tree = ast.parse(launcher)
     assignments = {node.targets[0].id: node.value for node in tree.body if isinstance(node, ast.Assign)
@@ -142,9 +142,12 @@ def stage(source: Path, target: Path, sudo_hcpre: bool = False) -> None:
     paths = [] if sudo_hcpre else [hcpre / item for item in items]
     experiment = Path("experiments/dsv41_tiny")
     paths += [file.relative_to(source) for file in (source / experiment).glob("*.py")]
-    for required in [experiment / "patch_topk_softplus_sqrt.py", experiment / "sitecustomize.py"]:
+    assets = experiment / "engram_assets.json"
+    paths.append(assets)
+    for required in [experiment / "patch_topk_softplus_sqrt.py", experiment / "sitecustomize.py", assets]:
         if not (source / required).is_file():
             raise FileNotFoundError(source / required)
+    json.loads((source / assets).read_text(encoding="utf-8"))
     target.mkdir()
     if sudo_hcpre:
         if not re.fullmatch(r"tmp/hcpre-fixed\.[\w-]+/vendors/custom_transformer/op_impl/ai_core/tbe",
