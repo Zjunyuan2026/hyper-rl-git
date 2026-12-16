@@ -16,6 +16,7 @@
 import argparse
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -106,6 +107,30 @@ class TestA3Launcher(unittest.TestCase):
                 self.assertEqual(volumes[mount["name"]]["hostPath"]["path"], str(host))
             for folder in ("models", "datasets"):
                 self.assertFalse((manifest.parent / "runtime" / folder).exists())
+
+    def test_hcpre_read_only_archive(self):
+        items = ("kernel/ascend910_93/hc_pre", "kernel/config/ascend910_93/hc_pre.json",
+                 "custom_transformer_impl/ascendc/hc_pre", "custom_transformer_impl/dynamic/hc_pre.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "stage"
+            target.mkdir()
+            sample = root / "sample"
+            sample.write_bytes(b"operator")
+
+            def archive(command, stdout, check):
+                self.assertTrue(check)
+                self.assertEqual(command, ["sudo", "tar", "-cf", "-", "-C", str(root), "--", *items])
+                with tarfile.open(fileobj=stdout, mode="w") as stream:
+                    for name in items:
+                        stream.add(sample, arcname=name if name.endswith((".json", ".py")) else name + "/op")
+
+            with patch("subprocess.run", side_effect=archive) as run:
+                with self.assertRaises(ValueError):
+                    prepare_a3._read_hcpre(root, target, ("../other",))
+                run.assert_not_called()
+                prepare_a3._read_hcpre(root, target, items)
+                self.assertEqual((target / items[0] / "op").read_bytes(), b"operator")
 
     def test_topologies(self):
         for tp, rtp in ((1, 1), (2, 4), (4, 2), (8, 1)):

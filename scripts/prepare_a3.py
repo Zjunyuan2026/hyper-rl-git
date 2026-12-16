@@ -23,6 +23,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import tarfile
 import tempfile
 from typing import Optional
 
@@ -94,7 +96,37 @@ def mount_assets(job: dict, models: Path, datasets: Path) -> None:
         print(f"Read-only: {host} -> {path}")
 
 
-def stage(source: Path, target: Path) -> None:
+def _read_hcpre(assets: Path, target: Path, items: tuple) -> None:
+    """Read a fixed list via sudo tar. Only the invoking user writes the private copy."""
+    allowed = ("kernel/ascend910_93/hc_pre", "kernel/config/ascend910_93/hc_pre.json",
+               "custom_transformer_impl/ascendc/hc_pre", "custom_transformer_impl/dynamic/hc_pre.py")
+    if set(items) != set(allowed):
+        raise ValueError("Unexpected HcPre asset list; refusing privileged read")
+    print(f"Reading four HcPre artifacts from {assets} via sudo tar", flush=True)
+    with tempfile.TemporaryFile(dir=target) as stream:
+        subprocess.run(["sudo", "tar", "-cf", "-", "-C", str(assets), "--", *allowed],
+                       stdout=stream, check=True)
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            for member in archive:
+                relative = Path(member.name)
+                if (".." in relative.parts or relative.is_absolute()
+                        or not any(Path(root) == relative or Path(root) in relative.parents for root in allowed)):
+                    raise ValueError(f"Unexpected archive path {relative}")
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"Expected regular HcPre file: {relative}")
+                dest = target / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as src, dest.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+    for name in allowed:
+        if not (target / name).exists():
+            raise FileNotFoundError(target / name)
+
+
+def stage(source: Path, target: Path, sudo_hcpre: bool = False) -> None:
     """Copy only Python patches and required HcPre artifacts."""
     launcher = (source / "validate.py").read_text(encoding="utf-8")
     tree = ast.parse(launcher)
@@ -105,13 +137,19 @@ def stage(source: Path, target: Path) -> None:
             and isinstance(stage_expr.left, ast.Name) and stage_expr.left.id == "ROOT"):
         raise ValueError("Unknown validation STAGE layout")
     hcpre = Path(ast.literal_eval(stage_expr.right))
-    paths = [hcpre / item for item in ast.literal_eval(assignments["ITEMS"])]
+    items = tuple(ast.literal_eval(assignments["ITEMS"]))
+    paths = [] if sudo_hcpre else [hcpre / item for item in items]
     experiment = Path("experiments/dsv41_tiny")
     paths += [file.relative_to(source) for file in (source / experiment).glob("*.py")]
     for required in [experiment / "patch_topk_softplus_sqrt.py", experiment / "sitecustomize.py"]:
         if not (source / required).is_file():
             raise FileNotFoundError(source / required)
     target.mkdir()
+    if sudo_hcpre:
+        if not re.fullmatch(r"tmp/hcpre-fixed\.[\w-]+/vendors/custom_transformer/op_impl/ai_core/tbe",
+                            hcpre.as_posix()):
+            raise ValueError("Unexpected HcPre stage path")
+        _read_hcpre(source / hcpre, target / hcpre, items)
     for relative in paths:
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"Unexpected asset path {relative}")
@@ -131,10 +169,12 @@ def stage(source: Path, target: Path) -> None:
 
 
 def prepare(template: Path, name: str, repo: Path, model_root: Optional[Path] = None,
-            dataset_root: Optional[Path] = None) -> Path:
+            dataset_root: Optional[Path] = None, sudo_hcpre: bool = False) -> Path:
     """Publish an isolated runtime without copying the shared model or dataset."""
     job = json.loads(template.read_text(encoding="utf-8"))
     source = configure(job, name, repo)
+    if sudo_hcpre and source != template.resolve().parent.parent:
+        raise ValueError("Expected the job template under the original runtime's configs directory")
     mount_assets(job, model_root or repo.parent / "model", dataset_root or repo.parent / "dataset")
     output = repo / "output"
     if output.is_symlink() or (output / "a3-shared").is_symlink():
@@ -146,7 +186,7 @@ def prepare(template: Path, name: str, repo: Path, model_root: Optional[Path] = 
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         work = Path(tmp) / "a3"
         work.mkdir()
-        stage(source, work / "runtime")
+        stage(source, work / "runtime", sudo_hcpre)
         (work / "job.json").write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
         work.rename(final)
     return final / "job.json"
@@ -158,5 +198,7 @@ if __name__ == "__main__":
     parser.add_argument("--name", required=True)
     parser.add_argument("--model-root", type=Path)
     parser.add_argument("--dataset-root", type=Path)
+    parser.add_argument("--sudo-hcpre", action="store_true", help="Use sudo tar only to read the four HcPre assets")
     args = parser.parse_args()
-    print(prepare(args.template, args.name, Path(__file__).resolve().parents[1], args.model_root, args.dataset_root))
+    print(prepare(args.template, args.name, Path(__file__).resolve().parents[1],
+                  args.model_root, args.dataset_root, args.sudo_hcpre))
