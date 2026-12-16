@@ -70,7 +70,8 @@ class TestA3Launcher(unittest.TestCase):
             hook, = dist.entry_points
             self.assertEqual(hook.value, "hyper_rl.rollout.vllm_plugin:install_runtime_hooks")
 
-    def test_launch_without_install(self):
+    @patch("subprocess.check_output", return_value=os.pathsep.join(("cann", "ops", "")))
+    def test_launch_without_install(self, cann):
         init = Mock()
         runtime = dict(runtime_environment=lambda _: {"PYTHONPATH": "repo"}, initialize=init,
                        source_fingerprint=lambda _: "digest")
@@ -85,7 +86,10 @@ class TestA3Launcher(unittest.TestCase):
             self.assertEqual(stage.args[0][2], "stage")
             self.assertEqual(verify.args[0][2], "verify")
             private = stage.args[0][-1]
-            self.assertEqual(call.call_args.kwargs["env"]["PYTHONPATH"], private + os.pathsep + "repo")
+            expected = os.pathsep.join((private, "repo", "cann", "ops"))
+            self.assertEqual(cann.call_args.kwargs["env"]["PYTHONPATH"], "")
+            self.assertEqual(verify.kwargs["env"]["PYTHONPATH"], expected)
+            self.assertEqual(call.call_args.kwargs["env"]["PYTHONPATH"], expected)
             self.assertFalse(Path(private).exists())
             call.reset_mock()
             run.side_effect = [None, None, RuntimeError("verification failed")]

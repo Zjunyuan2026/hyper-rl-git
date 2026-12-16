@@ -87,6 +87,11 @@ def _verify(dest: Path, repo: Path) -> None:
     import torch
     import torch_npu  # pylint: disable=unused-import
     import patch_topk_softplus_sqrt
+    from acl.rt import memcpy
+
+    if not callable(memcpy):
+        raise RuntimeError("CANN acl.rt.memcpy is unavailable")
+    print("[V41] CANN acl.rt.memcpy ready", flush=True)
 
     for name, root in (("vllm", dest), ("vllm_ascend", dest), ("hyper_rl", repo)):
         actual = _package(name)

@@ -74,6 +74,15 @@ def _write_config(args: argparse.Namespace, run: Path) -> None:
     print("[V41] preflight passed", flush=True)
 
 
+def _cann_pythonpath() -> str:
+    """Recover CANN paths discarded by the legacy launcher's PYTHONPATH assignment."""
+    paths = subprocess.check_output(
+        ["bash", "-c", 'source /usr/local/Ascend/cann/set_env.sh >/dev/null && printf "%s" "$PYTHONPATH"'],
+        env=dict(os.environ, PYTHONPATH=""), text=True,
+    )
+    return os.pathsep.join(path for path in paths.split(os.pathsep) if path)
+
+
 def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
     os.chdir(REPO)
     runtime = runpy.run_path(str(ROOT / "validate.py"))
@@ -95,7 +104,8 @@ def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
     helper = str(REPO / "scripts/a3_runtime.py")
     with tempfile.TemporaryDirectory(prefix="deps-", dir=run) as private:
         subprocess.run([sys.executable, helper, "stage", private], env=probe, check=True)
-        env["PYTHONPATH"] = private + os.pathsep + env["PYTHONPATH"]
+        paths = (private, env["PYTHONPATH"], _cann_pythonpath())
+        env["PYTHONPATH"] = os.pathsep.join(path for path in paths if path)
         env["XDG_CACHE_HOME"] = str(Path(private) / "cache")
         subprocess.run([sys.executable, helper, "verify", private], env=env, check=True)
         return subprocess.call(command, env=env, pass_fds=(lock,))
