@@ -67,6 +67,12 @@ def bind_dense_batch_forward(model: torch.nn.Module, *, sequence_multiple: int =
         return model
     if getattr(model, "model", None) is None:
         raise ValueError("Dense batch adaptation requires a causal-LM backbone")
+    if sequence_multiple > 1 and "DeepseekV41ForCausalLM" in architectures:
+        # CSA2 masks TP-reduced scores in place. Only the discrete selection
+        # returns integer IDs; projections and auxiliary losses still need autograd.
+        for module in model.modules():
+            if any(cls.__name__ == "CSA2Indexer" for cls in type(module).__mro__):
+                module._select_indices = torch.no_grad()(module._select_indices)
     original_forward = model.forward
 
     @wraps(original_forward)
