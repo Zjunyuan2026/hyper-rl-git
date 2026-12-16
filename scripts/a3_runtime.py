@@ -47,13 +47,14 @@ def _chunk_hc_pre(model: Path) -> None:
     signature = "    def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):"
     if source.count(signature + "\n        return torch.ops._C_ascend.npu_hc_pre_v3(") != 1:
         raise RuntimeError(f"Unexpected V4.1 HcPre implementation in {model}")
-    # Large launches can corrupt post/pre coefficients even when padded to a multiple of 64.
+    # Even finite 64-row launches can corrupt the pre coefficients on A3.
     wrapper = """
-        if x.shape[0] <= 64:
+        chunk_rows = 32
+        if x.shape[0] <= chunk_rows:
             return self._hc_pre_native(x, hc_fn, hc_scale, hc_base, pre_mix)
         parts = []
-        for start in range(0, x.shape[0], 64):
-            rows = slice(start, start + 64)
+        for start in range(0, x.shape[0], chunk_rows):
+            rows = slice(start, start + chunk_rows)
             mix = None if pre_mix is None else pre_mix[rows]
             parts.append(self._hc_pre_native(x[rows], hc_fn, hc_scale, hc_base, mix))
         return tuple(torch.cat(group, dim=0) for group in zip(*parts))
@@ -61,7 +62,7 @@ def _chunk_hc_pre(model: Path) -> None:
 """
     native = signature.replace("def hc_pre(", "def _hc_pre_native(")
     model.write_text(source.replace(signature, signature + wrapper + native), encoding="utf-8")
-    print("[V41] private HcPre chunk_rows=64", flush=True)
+    print("[V41] private HcPre chunk_rows=32", flush=True)
 
 
 def _stage_packages(dest: Path, runtime: dict) -> None:
