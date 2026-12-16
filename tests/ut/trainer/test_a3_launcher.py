@@ -49,6 +49,12 @@ class TestA3Launcher(unittest.TestCase):
             root = Path(tmp).resolve()
             private = root / "deps"
             engine = Path("vllm/v1/engine/async_llm.py")
+            model = Path("vllm_ascend/models/deepseek_v41/model.py")
+            (root / model).parent.mkdir(parents=True)
+            (root / model).write_text(
+                "class Decoder:\n"
+                "    def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):\n"
+                "        return torch.ops._C_ascend.npu_hc_pre_v3(x, hc_fn, hc_scale, hc_base, pre_mix)\n")
             header = Path("custom_transformer_impl/ascendc/hc_pre/hc_pre_m_k_split_core.h")
             original = Path("vllm_ascend") / a3_runtime._VENDOR / header
             for path in (root / engine, root / original, root / "stage" / header):
@@ -64,6 +70,8 @@ class TestA3Launcher(unittest.TestCase):
             self.assertEqual((root / original).read_text(), "old")
             self.assertEqual((private / engine).read_text(), "old-patched")
             self.assertEqual((private / original).read_text(), fixed)
+            self.assertNotIn("_hc_pre_native", (root / model).read_text())
+            self.assertIn("_hc_pre_native", (private / model).read_text())
             with patch.object(importlib.metadata, "entry_points", return_value=()):
                 a3_runtime._plugin_metadata(private, Path(__file__).resolve().parents[3])
             dist, = importlib.metadata.distributions(path=[str(private)])

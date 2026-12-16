@@ -41,6 +41,29 @@ def _package(name: str) -> Path:
     return Path(spec.origin).resolve().parent
 
 
+def _chunk_hc_pre(model: Path) -> None:
+    """Limit each tiny V4.1 HcPre launch to the row count verified on A3."""
+    source = model.read_text(encoding="utf-8")
+    signature = "    def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):"
+    if source.count(signature + "\n        return torch.ops._C_ascend.npu_hc_pre_v3(") != 1:
+        raise RuntimeError(f"Unexpected V4.1 HcPre implementation in {model}")
+    # Large launches can corrupt post/pre coefficients even when padded to a multiple of 64.
+    wrapper = """
+        if x.shape[0] <= 64:
+            return self._hc_pre_native(x, hc_fn, hc_scale, hc_base, pre_mix)
+        parts = []
+        for start in range(0, x.shape[0], 64):
+            rows = slice(start, start + 64)
+            mix = None if pre_mix is None else pre_mix[rows]
+            parts.append(self._hc_pre_native(x[rows], hc_fn, hc_scale, hc_base, mix))
+        return tuple(torch.cat(group, dim=0) for group in zip(*parts))
+
+"""
+    native = signature.replace("def hc_pre(", "def _hc_pre_native(")
+    model.write_text(source.replace(signature, signature + wrapper + native), encoding="utf-8")
+    print("[V41] private HcPre chunk_rows=64", flush=True)
+
+
 def _stage_packages(dest: Path, runtime: dict) -> None:
     """Copy regular files, including native libraries, without links back to the installation."""
     for name in ("vllm", "vllm_ascend"):
@@ -52,6 +75,7 @@ def _stage_packages(dest: Path, runtime: dict) -> None:
 
     engine = dest / "vllm/v1/engine/async_llm.py"
     engine.write_text(runtime["patch_async_shutdown"](engine.read_text()))
+    _chunk_hc_pre(dest / "vllm_ascend/models/deepseek_v41/model.py")
     vendor = dest / "vllm_ascend" / _VENDOR
     stage = runtime["STAGE"]
     header = stage / "custom_transformer_impl/ascendc/hc_pre/hc_pre_m_k_split_core.h"
