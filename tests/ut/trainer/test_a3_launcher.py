@@ -113,14 +113,21 @@ class TestA3Launcher(unittest.TestCase):
                  "custom_transformer_impl/ascendc/hc_pre", "custom_transformer_impl/dynamic/hc_pre.py")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            target = root / "stage"
-            target.mkdir()
+            stage = "tmp/hcpre-fixed.test/vendors/custom_transformer/op_impl/ai_core/tbe"
+            runtime = root / "runtime"
+            target = runtime / stage
+            experiment = root / "experiments/dsv41_tiny"
+            experiment.mkdir(parents=True)
+            for module in ("patch_topk_softplus_sqrt", "sitecustomize"):
+                (experiment / (module + ".py")).touch()
+            (root / "validate.py").write_text(
+                f'STAGE = ROOT / "{stage}"\nITEMS = {items!r}\nentry = selected / "scripts/train_rl.py"\n')
             sample = root / "sample"
             sample.write_bytes(b"operator")
 
             def archive(command, stdout, check):
                 self.assertTrue(check)
-                self.assertEqual(command, ["sudo", "tar", "-cf", "-", "-C", str(root), "--", *items])
+                self.assertEqual(command, ["sudo", "tar", "-cf", "-", "-C", str(root / stage), "--", *items])
                 with tarfile.open(fileobj=stdout, mode="w") as stream:
                     for name in items:
                         stream.add(sample, arcname=name if name.endswith((".json", ".py")) else name + "/op")
@@ -129,7 +136,9 @@ class TestA3Launcher(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     prepare_a3._read_hcpre(root, target, ("../other",))
                 run.assert_not_called()
-                prepare_a3._read_hcpre(root, target, items)
+                self.assertFalse(target.exists())
+                prepare_a3.stage(root, runtime, sudo_hcpre=True)
+                run.assert_called_once()
                 self.assertEqual((target / items[0] / "op").read_bytes(), b"operator")
 
     def test_topologies(self):

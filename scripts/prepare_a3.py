@@ -102,6 +102,7 @@ def _read_hcpre(assets: Path, target: Path, items: tuple) -> None:
                "custom_transformer_impl/ascendc/hc_pre", "custom_transformer_impl/dynamic/hc_pre.py")
     if set(items) != set(allowed):
         raise ValueError("Unexpected HcPre asset list; refusing privileged read")
+    target.mkdir(parents=True, exist_ok=True)
     print(f"Reading four HcPre artifacts from {assets} via sudo tar", flush=True)
     with tempfile.TemporaryFile(dir=target) as stream:
         subprocess.run(["sudo", "tar", "-cf", "-", "-C", str(assets), "--", *allowed],
