@@ -22,12 +22,14 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 
 REPO = Path("/repo")
@@ -113,8 +115,16 @@ def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
         return 0
     if not args.prepare_ops:
         for port in (62599, 19501):
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", port))
+            for attempt in range(31):
+                try:
+                    with socket.socket() as sock:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        sock.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    if attempt == 30:
+                        raise
+                    time.sleep(1)
     fingerprint = runtime["source_fingerprint"](REPO)
     worker = ROOT / ("reload.py" if args.reload else "validate.py")
     command = [sys.executable, "-u", "-m", "torch.distributed.run", "--nnodes=1", "--nproc_per_node=8",
@@ -139,11 +149,58 @@ def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
         return subprocess.call(command, env=env, pass_fds=(lock,))
 
 
+def _case_result(log: Path, code: int, steps: int, reload_only: bool) -> dict:
+    """Require per-step publications or all eight unchanged-policy comparisons."""
+    seen = set()
+    warnings = 0
+    error = ""
+    pattern = r"\[V41\] rank=(\d+) reload=0->1 " if reload_only else r"\[V41\] step=(\d+) published=\1 "
+    with log.open(errors="replace") as stream:
+        for line in stream:
+            match = re.search(pattern, line)
+            if match:
+                seen.add(int(match[1]))
+            warnings += line.count("Failed to load weights")
+            if not error and re.search(r"\w+Error:|JSON compliant: nan|[=:] ?[-+]?(?:nan|inf)\b", line, re.I):
+                error = line.strip()[:240]
+    expected = set(range(8)) if reload_only else set(range(1, steps + 1))
+    ok = code == 0 and seen == expected and not error
+    return dict(ok=ok, exit_code=code, missing=sorted(expected - seen), weight_warnings=warnings, error=error)
+
+
+def _matrix(run: Path, args: argparse.Namespace, lock: int) -> int:
+    """Run isolated cases serially while retaining the parent validation lock and shared extension cache."""
+    cases = {}
+    for mode in ("train", "reload"):
+        for tp in (1, 2, 4, 8):
+            for rtp in (1, 2, 4, 8):
+                name = f"{mode}-t{8 // tp}x{tp}-r{8 // rtp}x{rtp}"
+                case = run.with_name(f"{run.name}-{name}")
+                case.mkdir()
+                log = case / "train.log"
+                print(f"[{len(cases) + 1}/32] {name} log={log}", flush=True)
+                command = [sys.executable, "-S", "-u", str(SCRIPT), "_run", str(case), str(args.steps),
+                           "--train-tp", str(tp), "--rollout-tp", str(rtp), "--prompts", str(args.prompts)]
+                if mode == "reload":
+                    command.append("--reload")
+                elif args.no_collect_log_probs:
+                    command.append("--no-collect-log-probs")
+                with log.open("w") as stream:
+                    code = subprocess.call(command, stdout=stream, stderr=subprocess.STDOUT, pass_fds=(lock,))
+                result = _case_result(log, code, args.steps, mode == "reload")
+                cases[name] = result
+                (run / "matrix.json").write_text(json.dumps(cases, indent=2))
+                print(f"{name} {json.dumps(result)}", flush=True)
+    passed = sum(case["ok"] for case in cases.values())
+    print(f"[V41] completed={len(cases)} passed={passed} failed={len(cases) - passed}", flush=True)
+    return int(passed != len(cases))
+
+
 def _run(run: Path, args: argparse.Namespace) -> int:
     lock = int(os.environ["A3_LOCK_FD"])
     status = 1
     try:
-        status = _launch(args, run, lock)
+        status = _matrix(run, args, lock) if args.matrix else _launch(args, run, lock)
         return status
     finally:
         (run / "result.json").write_text(json.dumps({"exit_code": status}))
@@ -191,6 +248,8 @@ def main() -> int:
                         help="Skip vLLM token logprobs for an actor-scored pipeline comparison only.")
     parser.add_argument("--background", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--matrix", action="store_true",
+                      help="Run 16 training meshes followed by 16 greedy reload comparisons on eight NPUs.")
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--prepare-ops", action="store_true",
                       help="Build the seven observed V4.1 CANN extensions once without launching training.")
@@ -198,6 +257,9 @@ def main() -> int:
     args = parser.parse_args(sys.argv[3:] if internal else sys.argv[1:])
     if args.steps < 1:
         parser.error("steps must be positive")
+    if args.matrix and (args.ep is not None or args.train_tp != 1 or args.rollout_tp != 1 or args.prompts % 8
+                        or args.prompts < 8):
+        parser.error("--matrix selects TP and EP automatically and requires --prompts to be a positive multiple of 8")
     if not internal:
         return _start(args)
     if sys.argv[1] == "_config":

@@ -58,6 +58,8 @@ def main() -> None:
             if not torch.equal(before.sequences, after.sequences):
                 raise RuntimeError(f"Greedy tokens changed: {before.sequences.tolist()} -> {after.sequences.tolist()}")
             left, right = before.rollout_log_probs[mask], after.rollout_log_probs[mask]
+            if not torch.isfinite(left).all() or not torch.isfinite(right).all():
+                raise RuntimeError("Non-finite rollout log probabilities before or after IPC publication")
             delta = (left - right).abs()
             print(f"[V41] rank={os.environ['RANK']} reload=0->1 tokens={left.numel()} "
                   f"mean_abs={delta.mean().item()} max_abs={delta.max().item()}", flush=True)
