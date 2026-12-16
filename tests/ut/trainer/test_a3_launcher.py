@@ -14,7 +14,9 @@
 # ============================================================================
 """Check host-side isolation and eight-device container launch parameters on CPU."""
 import argparse
+import importlib.metadata
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -22,7 +24,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hyper_rl.config.loader import load_config
-from scripts import prepare_a3, validate_parallel
+from scripts import a3_runtime, prepare_a3, validate_parallel
 
 
 def _template(source: Path) -> dict:
@@ -41,6 +43,56 @@ def _template(source: Path) -> dict:
 
 class TestA3Launcher(unittest.TestCase):
     """Verify mount replacement, rejected inputs and prompt counts."""
+
+    def test_private_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            private = root / "deps"
+            engine = Path("vllm/v1/engine/async_llm.py")
+            header = Path("custom_transformer_impl/ascendc/hc_pre/hc_pre_m_k_split_core.h")
+            original = Path("vllm_ascend") / a3_runtime._VENDOR / header
+            for path in (root / engine, root / original, root / "stage" / header):
+                path.parent.mkdir(parents=True)
+                path.write_text("old")
+            fixed = "curRowFactor * tilingData->hcMult, curDFactor"
+            (root / "stage" / header).write_text(fixed)
+            runtime = dict(STAGE=root / "stage", ITEMS=[header.parent], digest=Path.read_bytes,
+                           patch_async_shutdown=lambda text: text + "-patched")
+            with patch.object(a3_runtime, "_package", side_effect=lambda name: root / name):
+                a3_runtime._stage_packages(private, runtime)
+            self.assertEqual((root / engine).read_text(), "old")
+            self.assertEqual((root / original).read_text(), "old")
+            self.assertEqual((private / engine).read_text(), "old-patched")
+            self.assertEqual((private / original).read_text(), fixed)
+            with patch.object(importlib.metadata, "entry_points", return_value=()):
+                a3_runtime._plugin_metadata(private, Path(__file__).resolve().parents[3])
+            dist, = importlib.metadata.distributions(path=[str(private)])
+            hook, = dist.entry_points
+            self.assertEqual(hook.value, "hyper_rl.rollout.vllm_plugin:install_runtime_hooks")
+
+    def test_launch_without_install(self):
+        init = Mock()
+        runtime = dict(runtime_environment=lambda _: {"PYTHONPATH": "repo"}, initialize=init,
+                       source_fingerprint=lambda _: "digest")
+        args = argparse.Namespace(preflight=False, reload=False)
+        with tempfile.TemporaryDirectory() as tmp, patch("os.chdir"), patch("socket.socket"), \
+                patch("runpy.run_path", return_value=runtime), patch("subprocess.run") as run, \
+                patch("subprocess.call", return_value=0) as call:
+            self.assertEqual(validate_parallel._launch(args, Path(tmp), 12), 0)
+            init.assert_not_called()
+            config, stage, verify = run.call_args_list
+            self.assertEqual(config.args[0][2], "_config")
+            self.assertEqual(stage.args[0][2], "stage")
+            self.assertEqual(verify.args[0][2], "verify")
+            private = stage.args[0][-1]
+            self.assertEqual(call.call_args.kwargs["env"]["PYTHONPATH"], private + os.pathsep + "repo")
+            self.assertFalse(Path(private).exists())
+            call.reset_mock()
+            run.side_effect = [None, None, RuntimeError("verification failed")]
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                validate_parallel._launch(args, Path(tmp), 12)
+            call.assert_not_called()
+            self.assertFalse(list(Path(tmp).glob("deps-*")))
 
     def test_template(self):
         with tempfile.TemporaryDirectory() as tmp:

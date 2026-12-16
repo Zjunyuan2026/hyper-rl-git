@@ -85,13 +85,18 @@ def _launch(args: argparse.Namespace, run: Path, lock: int) -> int:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", port))
     fingerprint = runtime["source_fingerprint"](REPO)
-    runtime["initialize"](REPO, fingerprint, env)
     worker = ROOT / ("reload.py" if args.reload else "validate.py")
     command = [sys.executable, "-u", "-m", "torch.distributed.run", "--nnodes=1", "--nproc_per_node=8",
                "--master_addr=127.0.0.1", "--master_port=62599", str(worker), "_worker", str(REPO),
                str(run / "train.yaml")]
     (run / "launch.json").write_text(json.dumps({"command": command, "source_sha256": fingerprint}, indent=2))
-    return subprocess.call(command, env=env, pass_fds=(lock,))
+    helper = str(REPO / "scripts/a3_runtime.py")
+    with tempfile.TemporaryDirectory(prefix="deps-", dir=run) as private:
+        subprocess.run([sys.executable, helper, "stage", private], env=probe, check=True)
+        env["PYTHONPATH"] = private + os.pathsep + env["PYTHONPATH"]
+        env["XDG_CACHE_HOME"] = str(Path(private) / "cache")
+        subprocess.run([sys.executable, helper, "verify", private], env=env, check=True)
+        return subprocess.call(command, env=env, pass_fds=(lock,))
 
 
 def _run(run: Path, args: argparse.Namespace) -> int:
