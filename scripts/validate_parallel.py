@@ -157,8 +157,8 @@ def _case_result(log: Path, code: int, steps: int, reload_only: bool) -> dict:
     pattern = r"\[V41\] rank=(\d+) reload=0->1 " if reload_only else r"\[V41\] step=(\d+) published=\1 "
     with log.open(errors="replace") as stream:
         for line in stream:
-            match = re.search(pattern, line)
-            if match:
+            # Concurrent ranks can write several complete markers on one line.
+            for match in re.finditer(pattern, line):
                 seen.add(int(match[1]))
             warnings += line.count("Failed to load weights")
             if not error and re.search(r"\w+Error:|JSON compliant: nan|[=:] ?[-+]?(?:nan|inf)\b", line, re.I):
