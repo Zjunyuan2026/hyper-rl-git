@@ -15,7 +15,7 @@
 """Validate V4.1 attention sinks while preserving vLLM kernel storage."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-import logging
+import os
 from typing import Any, Iterator
 
 import torch
@@ -52,6 +52,8 @@ def _v41_sink_targets(model: Any, incoming: dict, rank: int, size: int) -> dict:
     owners = {}
     for path, module in model.named_modules():
         key = path.removeprefix("language_model.") + ".attn_sink"
+        if path.endswith(".self_attn") and type(module).__name__ == "DeepseekV41Attention" and key not in incoming:
+            raise RuntimeError(f"Missing V4.1 attention sink {key}")
         if key in incoming:
             if key in owners:
                 raise RuntimeError(f"Ambiguous V4.1 attention owner for {key}")
@@ -68,8 +70,9 @@ def _v41_sink_targets(model: Any, incoming: dict, rank: int, size: int) -> dict:
 
 
 @torch.no_grad()
-def _verify_v41_sinks(targets: dict) -> None:
+def _verify_v41_sinks(targets: dict) -> tuple[int, int]:
     """Refresh stale restored sink tensors in place without replacing graph storage."""
+    checked = refreshed = 0
     for layer, (name, value, rank, size) in targets.items():
         sink = getattr(layer, "attn_sink", None)
         if sink is None and type(layer).__name__ == "AscendDeepseekSparseAttention":
@@ -87,14 +90,16 @@ def _verify_v41_sinks(targets: dict) -> None:
             sink.copy_(expected)
             if not torch.equal(sink, expected):
                 raise RuntimeError(f"Failed to restore {name} on TP rank {rank}")
+            refreshed += 1
+        checked += 1
+    return checked, refreshed
 
 
 @contextmanager
-def verify_sink_reload(model: Any, incoming: dict) -> Iterator[None]:
+def verify_sink_reload(model: Any, incoming: dict, *, version: int) -> Iterator[None]:
     """Keep fallback handling local to the V4.1 reload and verify before version publication."""
     if not incoming:
-        yield
-        return
+        raise RuntimeError(f"No V4.1 attention sinks received for version {version}")
     from vllm.distributed import get_tp_group  # pylint: disable=C0415
 
     tp = get_tp_group()
@@ -102,7 +107,9 @@ def verify_sink_reload(model: Any, incoming: dict) -> Iterator[None]:
     token = _V41_RELOAD.set(targets)
     try:
         yield
-        _verify_v41_sinks(targets)
-        logging.getLogger(__name__).info("[V41] verified attention sinks=%d tp_rank=%d", len(targets), tp.rank_in_group)
+        checked, refreshed = _verify_v41_sinks(targets)
+        # Worker logging configurations may discard the application's INFO records.
+        print(f"[V41] verified attention sinks={len(incoming)} version={version} pid={os.getpid()} "
+              f"tp_rank={tp.rank_in_group} checked={checked} refreshed={refreshed}", flush=True)
     finally:
         _V41_RELOAD.reset(token)

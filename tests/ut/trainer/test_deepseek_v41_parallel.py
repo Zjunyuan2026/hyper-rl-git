@@ -44,19 +44,25 @@ class TestV41Parallel(unittest.TestCase):
         source = {"model.self_attn.attn_sink": torch.arange(8.0)}
         tp = SimpleNamespace(get_tp_group=lambda: SimpleNamespace(rank_in_group=1, world_size=2))
         with patch.dict(sys.modules, {"vllm.distributed": tp}):
-            with verify_sink_reload(model, source):
+            with self.assertRaisesRegex(RuntimeError, "No V4.1 attention sinks"):
+                with verify_sink_reload(model, {}, version=1):
+                    pass
+            with patch("builtins.print") as output, verify_sink_reload(model, source, version=1):
                 for layer in attention.modules():
                     layer.attn_sink = torch.nn.Parameter(torch.zeros(4))
                     self.assertTrue(v41_restored_layer(layer))
                 self.assertTrue(v41_restored_layer(cache))
                 cache.weight = torch.nn.Parameter(torch.ones(1))
                 self.assertFalse(v41_restored_layer(cache))
+            self.assertIn("sinks=1 version=1", output.call_args.args[0])
+            self.assertIn("checked=2 refreshed=2", output.call_args.args[0])
             for layer in attention.modules():
                 torch.testing.assert_close(layer.attn_sink, torch.arange(4.0, 8.0))
                 self.assertFalse(v41_restored_layer(layer))
             source["model.self_attn.attn_sink"][4] = float("nan")
-            with self.assertRaisesRegex(RuntimeError, "Non-finite"), verify_sink_reload(model.language_model, source):
-                pass
+            with self.assertRaisesRegex(RuntimeError, "Non-finite"):
+                with verify_sink_reload(model.language_model, source, version=2):
+                    pass
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

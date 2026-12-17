@@ -15,6 +15,7 @@
 """vLLM worker hooks used by Actor-to-rollout weight synchronization."""
 import asyncio
 import base64
+from contextlib import nullcontext
 import gc
 from importlib.metadata import version as package_version
 import inspect
@@ -567,7 +568,10 @@ def _finalize_moe_checkpoint_reload(worker: Any) -> None:
     if missing:
         raise RuntimeError(f"MoE checkpoint update is incomplete: missing={sorted(missing)}")
     model = worker.model_runner.get_model()
-    with verify_sink_reload(model, getattr(worker, "_rl_v41_sinks", {})):
+    verification = nullcontext()
+    if NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+        verification = verify_sink_reload(model, worker._rl_v41_sinks, version=worker._rl_pending_policy_version)
+    with verification:
         with torch.device(worker.device):
             finalize_layerwise_reload(model, worker.model_config)
     torch.npu.current_stream().synchronize()
@@ -670,6 +674,8 @@ def _finish_custom_weight_update(worker: Any, *, reset_lora_state: bool = False)
         worker.model_runner.get_model().finish_weight_update()
     if getattr(worker, "_rl_layerwise_reload", False):
         _finalize_moe_checkpoint_reload(worker)
+    elif NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+        raise RuntimeError("V4.1 publication requires a layerwise reload with attention sink verification")
     if NATIVE_QWEN3_5_ARCHITECTURE in _worker_architectures(worker):
         expected = getattr(worker, "_rl_expected_weights", set())
         missing = expected - getattr(worker, "_rl_received_weights", set())
