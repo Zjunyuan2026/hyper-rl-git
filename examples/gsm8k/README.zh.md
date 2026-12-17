@@ -4,23 +4,79 @@
 
 这里提供完整模型在 GSM8K 上的 native 与 unified 训练对照，比较 reward、耗时和吞吐。验证算子或并行改动后逐 token 的 log-prob 是否一致，请使用[两步数值验收](../consistency/README.md)。
 
-## DeepSeek V4.1 4L4E 单机八卡同步训练
+<a id="v41-parallel"></a>
+
+## DeepSeek V4.1 减层模型单机八卡同步训推
+
+本节使用 4 层、4 个路由专家的模型（4L4E）运行 GSM8K。推理先生成样本，训练再更新策略并同步权重，两端轮流使用同一组 8 张 NPU。**训练 TP 可选 1、2、4、8，推理 TP 只选 1、2。**
+
+### 第一次运行
 
 此示例面向 Ascend A3、Python 3.12、CANN 9.2.1、vLLM 和 vLLM-Ascend 0.30.0。
-镜像需包含项目锁定的 Hyper-Parallel wheel 与训练依赖。在仓库根目录运行，模型和数据可以只读挂载。
+镜像需包含 [项目锁定的 Hyper-Parallel wheel](../../pyproject.toml) 与训练依赖。
+在容器内进入仓库根目录，将下面的路径改为容器内的实际挂载路径。两份模型应来自同一检查点，分别使用 Hugging Face 训练格式和 vLLM 推理格式。模型与数据可只读挂载，日志目录需可写并支持符号链接。
 
 ```bash
 export HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf
 export VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm
 export TRAIN_DATA=/data/gsm8k/train.parquet
 export LOG_DIR=/output/v41
-EP=4 STEPS=3 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 4 2 4 2
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+
+# 预检模型、数据路径和并行配置。预检通过后，启动 3 步训练。
+PREFLIGHT_ONLY=1 bash "$RUN" 4 2 4 2 && STEPS=3 bash "$RUN" 4 2 4 2
 ```
 
-四个参数依次为训练 DP、训练 TP、推理 DP、推理 TP。两端共用同一组设备，各自的 DP × TP 均为 8。
-当前模型有两个 Engram 头，推理 TP 选 1 或 2。训练 TP 为 1 时默认 EP 为 1，其余训练 TP 使用 EP 4。
-使用 `PREFLIGHT_ONLY=1` 可仅检查配置和准备运行文件，使用 `MODE=reload` 可对比同一策略发布前后的贪心输出。
-训练日志中的 `training/rollout_log_probs_diff_mean` 是 LogP MAE。
+### 如何设置 DP 和 TP
+
+[启动脚本](scripts/run_deepseek_v41_parallel.sh) 的四个位置参数固定为 **训练 DP、训练 TP、推理 DP、推理 TP**。
+DP（数据并行）决定有几组设备处理不同样本，TP（张量并行）决定每组用几张卡共同计算。
+例如 `4 2 4 2` 表示训练和推理各自都分成 4 组，每组 2 卡。
+
+八卡时先分别选择两端的 TP，再用 `DP = 8 / TP` 算出各自的 DP。下表每个单元格都给出了完整的四个参数。
+
+| 训练 DP | 训练 TP | 默认训练 EP | 推理 DP8、TP1 | 推理 DP4、TP2 |
+| ---: | ---: | ---: | :--- | :--- |
+| 8 | 1 | 1 | `8 1 8 1` | `8 1 4 2` |
+| 4 | 2 | 4 | `4 2 8 1` | `4 2 4 2` |
+| 2 | 4 | 4 | `2 4 8 1` | `2 4 4 2` |
+| 1 | 8 | 4 | `1 8 8 1` | `1 8 4 2` |
+
+在上面的终端中，等上一项任务结束后，任选一条运行。无需修改 [YAML 配置](configs/deepseek_v41_tiny_gsm8k_8npu.yaml)。
+
+```bash
+# 训推并行相同，均为 DP4、TP2
+STEPS=3 bash "$RUN" 4 2 4 2
+
+# 训推并行不同，训练 DP2、TP4，推理 DP4、TP2
+STEPS=3 bash "$RUN" 2 4 4 2
+```
+
+- **推理 TP 限制**。当前模型只有 2 个 Engram 头，现有推理分片方式要求头数能被 TP 整除。因此 `2 4 4 2` 可用，反过来的 `4 2 2 4` 会在预检时失败。
+- **专家并行 EP**。启动脚本按训练 TP 自动选择表中的 EP。EP 使用同一组设备，不再乘入总卡数。训练 TP 大于 1 时需要 EP 大于 1，且 EP 必须整除 4 个路由专家。
+- **批量大小**。`GLOBAL_PROMPTS` 默认是 8，必须能被训练 DP 整除。例如训练 DP2 时，每组分到 4 条提示。比较不同拓扑时建议保持全局提示数不变。
+
+### 如何确认运行成功
+
+预检成功会打印 `[V41] model and runtime preflight passed`。预检不会启动分布式训练。
+正式训练完成后应看到 `[V41] completed train`。启动时会打印本次日志路径，下面的命令可查看最近一次训练的关键指标。
+
+```bash
+log=$(ls -t "$LOG_DIR"/train_*.log | head -n 1)
+grep -E 'rollout_log_probs_diff_mean|Failed to load weights|Traceback|\[V41\] completed' "$log"
+```
+
+检查每一步的 `training/log_probs_valid_tokens` 是否大于 0，以及 `training/rollout_log_probs_diff_mean` 是否为有限值。
+后者是同一批有效生成 token 上训练与推理 LogP 的平均绝对误差（MAE）。若出现 NaN 或权重加载警告，请保留完整日志排查。
+
+如需单独检查权重同步，可在训练结束后运行以下命令。该模式保持策略不变，检查重新发布前后贪心生成的 token 是否一致，以及 LogP 的最大绝对误差是否在默认容差 0.01 内。此容差只用于重载检查。
+
+```bash
+MODE=reload bash "$RUN" 4 2 4 2
+```
+
+### 运行时文件与缓存
 
 两个模型目录都需要权重、配置和 tokenizer。优先使用 `ENGRAM_ASSETS` 或训练模型内的 `engram_assets.json`，
 缺省时用 Hyper-Parallel 从推理模型重建。历史绝对路径只在临时配置中替换。默认 `V41_HCPRE=torch`，
