@@ -48,9 +48,19 @@ def v41_restored_layer(layer: Any) -> bool:
 
 def _v41_sink_targets(model: Any, incoming: dict, rank: int, size: int) -> dict:
     """Resolve both the attention owner and its sparse kernel's sink alias."""
+    # Use the same checkpoint namespace as _deepseek_v41_expected_checkpoint_names.
+    owners = {}
+    for path, module in model.named_modules():
+        key = path.removeprefix("language_model.") + ".attn_sink"
+        if key in incoming:
+            if key in owners:
+                raise RuntimeError(f"Ambiguous V4.1 attention owner for {key}")
+            owners[key] = module
     targets = {}
     for name, value in incoming.items():
-        attention = model.get_submodule(name.removesuffix(".attn_sink"))
+        if name not in owners:
+            raise RuntimeError(f"Missing V4.1 attention owner for {name} on {type(model).__name__}")
+        attention = owners[name]
         for layer in attention.modules():
             if layer is attention or type(layer).__name__ == "AscendDeepseekSparseAttention":
                 targets[layer] = (name, value, rank, size)

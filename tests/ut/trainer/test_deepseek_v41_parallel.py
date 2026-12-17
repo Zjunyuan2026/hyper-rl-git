@@ -34,25 +34,28 @@ class TestV41Parallel(unittest.TestCase):
 
     def test_sink_reload(self):
         model = torch.nn.Module()
-        model.self_attn = torch.nn.Module()
-        model.self_attn.kernel = type("AscendDeepseekSparseAttention", (torch.nn.Module,), {})()
+        model.language_model = torch.nn.Module()
+        model.language_model.model = torch.nn.Module()
+        attention = torch.nn.Module()
+        model.language_model.model.self_attn = attention
+        attention.kernel = type("AscendDeepseekSparseAttention", (torch.nn.Module,), {})()
         cache = type("ComplexExpRotaryEmbedding", (torch.nn.Module,), {})()
         cache.register_buffer("full_rope_cos", torch.ones(1))
-        source = {"self_attn.attn_sink": torch.arange(8.0)}
+        source = {"model.self_attn.attn_sink": torch.arange(8.0)}
         tp = SimpleNamespace(get_tp_group=lambda: SimpleNamespace(rank_in_group=1, world_size=2))
         with patch.dict(sys.modules, {"vllm.distributed": tp}):
             with verify_sink_reload(model, source):
-                for layer in model.self_attn.modules():
+                for layer in attention.modules():
                     layer.attn_sink = torch.nn.Parameter(torch.zeros(4))
                     self.assertTrue(v41_restored_layer(layer))
                 self.assertTrue(v41_restored_layer(cache))
                 cache.weight = torch.nn.Parameter(torch.ones(1))
                 self.assertFalse(v41_restored_layer(cache))
-            for layer in model.self_attn.modules():
+            for layer in attention.modules():
                 torch.testing.assert_close(layer.attn_sink, torch.arange(4.0, 8.0))
                 self.assertFalse(v41_restored_layer(layer))
-            source["self_attn.attn_sink"][4] = float("nan")
-            with self.assertRaisesRegex(RuntimeError, "Non-finite"), verify_sink_reload(model, source):
+            source["model.self_attn.attn_sink"][4] = float("nan")
+            with self.assertRaisesRegex(RuntimeError, "Non-finite"), verify_sink_reload(model.language_model, source):
                 pass
 
     def setUp(self):
