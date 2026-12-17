@@ -37,6 +37,20 @@ from hyper_rl.utils.monitoring.metrics import (
 )
 
 
+def test_diagnostics_gather_only_dp_peers(monkeypatch):
+    group = object()
+    local = {"action_tokens": 8}
+
+    def gather(records, data, group=None):
+        assert group is mesh.group and len(records) == 2
+        records[:] = [data, {"action_tokens": 5}]
+
+    monkeypatch.setattr(metrics_module.dist, "all_gather_object", gather)
+    mesh = SimpleNamespace(rank_size=2, group=group)
+    assert metrics_module._gather_diagnostic_records(local, mesh) == [local, {"action_tokens": 5}]
+    assert metrics_module._gather_diagnostic_records(local, SimpleNamespace(rank_size=1, group=None)) == [local]
+
+
 def test_actor_metrics_aggregate_by_global_valid_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
