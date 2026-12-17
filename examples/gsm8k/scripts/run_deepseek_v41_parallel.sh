@@ -17,9 +17,6 @@ if ((world <= 1 || prompts % dp)); then
     echo "Require train DP*TP > 1 and GLOBAL_PROMPTS divisible by train DP" >&2
     exit 2
 fi
-ep=${EP:-$((tp > 1 ? 4 : 1))}
-[[ $ep =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive EP" >&2; exit 2; }
-edp=${EDP_SHARD:-$((ep > 1 ? world / ep : 1))}
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 $((world - 1)))}
 IFS=, read -ra devices <<< "$ASCEND_RT_VISIBLE_DEVICES"
 [[ ${#devices[@]} == "$world" ]] || { echo "Expected $world visible NPUs" >&2; exit 2; }
@@ -34,15 +31,13 @@ export VLLM_ASCEND_ENABLE_NZ=0 VLLM_BATCH_INVARIANT=0 TASK_QUEUE_ENABLE=2 HCCL_D
 export HCCL_IF_BASE_PORT=62600 HCCL_NPU_SOCKET_PORT_RANGE=62600-62799
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false VLLM_NO_USAGE_STATS=1
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4} PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-export HYPER_RL_VLLM_LEADER_FIRST=1 V41_HCPRE=${V41_HCPRE:-torch}
-[[ $V41_HCPRE == torch || $V41_HCPRE == native32 ]] || { echo "Invalid V41_HCPRE" >&2; exit 2; }
+export HYPER_RL_VLLM_LEADER_FIRST=1
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 mode=${MODE:-train}
 config=examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml
 args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp"
-    "--train.accelerator.ep=$ep" "--train.accelerator.edp_shard=$edp"
     "--rollout.vllm.data_parallel_size=$rdp" "--rollout.vllm.tensor_parallel_size=$rtp"
-    "--train.prompt_batch_size=$((prompts / dp))" "--train.response_mini_batch_size=$((prompts / dp * 4))"
+    "--train.prompt_batch_size=$((prompts / dp))"
     "--train.max_steps=$steps" --evaluation.enabled=false --logging.log_samples=0)
 entry=scripts/train_rl.py
 case $mode in
@@ -55,9 +50,6 @@ case $mode in
         ;;
     *) echo "MODE must be train, reload or reward_fixture" >&2; exit 2 ;;
 esac
-hf=${HF_MODEL:-/models/DeepSeek-V41-tiny-4L-4E-hf}
-rollout=${VLLM_MODEL:-/models/DeepSeek-V41-tiny-4L-4E-vllm}
-data=${TRAIN_DATA:-/data/gsm8k/train.parquet}
 logs=${LOG_DIR:-output/deepseek_v41}
 mkdir -p "$logs"
 logs=$(cd "$logs" && pwd -P)
@@ -66,20 +58,18 @@ work="$logs/runtime"
 (umask 077 && mkdir "$work") || { echo "Cannot create $work. Check active jobs or choose a new LOG_DIR." >&2; exit 1; }
 trap 'rm -rf -- "$work"' EXIT
 log="$logs/${mode}_t${dp}x${tp}_r${rdp}x${rtp}_$(date +%Y%m%d_%H%M%S)_$$.log"
-args+=("--model.weights_path=$work/hf" "--model.tokenizer_path=$work/hf"
-      "--rollout.vllm.model_path=$work/rollout" "--data.train_path=$data"
-      "--train.checkpoint.output_dir=$logs/checkpoints" "--logging.wandb.directory=$logs/wandb")
+args+=("--train.checkpoint.output_dir=$logs/checkpoints" "--logging.wandb.directory=$logs/wandb")
 {
-    echo "[V41] $mode devices=$ASCEND_RT_VISIBLE_DEVICES train=$dp*$tp ep=$ep rollout=$rdp*$rtp hc_pre=$V41_HCPRE"
+    echo "[V41] $mode devices=$ASCEND_RT_VISIBLE_DEVICES train=$dp*$tp rollout=$rdp*$rtp"
     echo "[V41] prompts=$prompts steps=$steps log=$log"
     if [[ $mode == reward_fixture ]]; then
         echo "[V41] TEST ONLY: synthetic rewards [0, 1, 2, 3] per prompt, independent of answer correctness"
     fi
-    python examples/gsm8k/scripts/v41_runtime.py "$work" "$hf" "$rollout" "${args[@]}" || exit $?
+    python examples/gsm8k/scripts/v41_runtime.py "$work" "${args[@]}" || exit $?
     if [[ ${PREFLIGHT_ONLY:-0} == 1 ]]; then exit 0; fi
     export PYTHONPATH="$work:$PYTHONPATH"
     export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-$logs/torch_extensions}
     python -m torch.distributed.run --nproc-per-node="$world" --master-port="${MASTER_PORT:-62599}" \
-        "$entry" "${args[@]}" || exit $?
+        "$entry" "$work/launch.yaml" || exit $?
     echo "[V41] completed $mode"
 } 2>&1 | grep --line-buffered -Fvx 'ninja: no work to do.' | tee "$log"

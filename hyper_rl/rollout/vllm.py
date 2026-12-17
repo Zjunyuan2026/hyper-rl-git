@@ -33,6 +33,7 @@ from urllib import request as urllib_request
 import torch
 import torch.distributed as dist
 
+from hyper_rl.config.deepseek_v41 import engram_config
 from hyper_rl.data.contracts import RouterTrace, resize_router_trace
 from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
 from hyper_rl.utils.cpu_threads import configure_inference_cpu_threads
@@ -971,13 +972,7 @@ class VLLMGenerationEngine:
             # Text-only RL: skip the vision tower and multimodal warmup.
             command.append("--language-model-only")
         if self._rollout_model.family == "deepseek_v41":
-            # Share the host Engram tables across colocated DP replicas; the
-            # hash-head count does not divide the TP x EDP shard grid otherwise.
-            engram_value = self._config.get("engram_config")
-            engram_payload = dict(engram_value) if isinstance(engram_value, dict) else {}
-            engram_payload.setdefault("cpu_offload", True)
-            engram_payload.setdefault("dp_shared_memory", True)
-            command.extend(("--engram-config", json.dumps(engram_payload)))
+            command.extend(("--engram-config", json.dumps(engram_config(self._config))))
         for key, default in (
             ("trust_remote_code", True),
             ("enable_expert_parallel", False),

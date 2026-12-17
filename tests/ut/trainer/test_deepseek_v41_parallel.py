@@ -14,6 +14,7 @@
 # ============================================================================
 """CPU checks for independent V4.1 meshes and single-document TP alignment."""
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -23,9 +24,10 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_rl.config.deepseek_v41 import validate_v41_parallel
+from examples.gsm8k.scripts.v41_compat import topk_hash_softplus_sqrt
+from examples.gsm8k.scripts.v41_runtime import prepare
+from hyper_rl.config.deepseek_v41 import engram_config, validate_v41_parallel
 from hyper_rl.config.loader import load_config
-from hyper_rl.rollout.v41_tiny import topk_hash_softplus_sqrt
 from hyper_rl.weight_sync.v41_reload import v41_restored_layer, verify_sink_reload
 from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward
 
@@ -106,6 +108,44 @@ class TestV41Parallel(unittest.TestCase):
         self.vllm.update(tensor_parallel_size=3, data_parallel_size=2)
         with self.assertRaisesRegex(ValueError, "rollout TP=3"):
             validate_v41_parallel(self.config, str(self.root))
+
+    def test_engram_shards(self):
+        self.model.update(engram_n_heads=2, engram_layer_ids=[1, 3], engram_max_ngram_size=2)
+        self.vllm.update(tensor_parallel_size=4, data_parallel_size=2)
+        path = self.root / "config.json"
+        path.write_text(json.dumps(self.model))
+        with self.assertRaisesRegex(ValueError, "Engram"):
+            validate_v41_parallel(self.config, str(self.root))
+        self.model.update(engram_max_ngram_size=3)
+        path.write_text(json.dumps(self.model))
+        validate_v41_parallel(self.config, str(self.root))
+        self.vllm["engram_config"] = {"dp_shared_memory": False}
+        with self.assertRaisesRegex(ValueError, "8 rollout shards"):
+            validate_v41_parallel(self.config, str(self.root))
+        self.assertFalse(engram_config({"data_parallel_size": 1})["dp_shared_memory"])
+
+    def test_native_launch_uses_checkpoint_dimensions(self):
+        self.model.update(num_hidden_layers=6, n_routed_experts=6, hc_mult=2, vocab_size=128)
+        (self.root / "config.json").write_text(json.dumps(self.model))
+        self.config["model"]["weights_path"] = str(self.root)
+        self.config["data"]["train_path"] = str(self.root / "train.parquet")
+        for name in ("train.parquet", "tokenizer.json", "model.safetensors"):
+            (self.root / name).touch()
+        self.mesh.update(tp=2, dp_shard=4)
+        module = "examples.gsm8k.scripts.v41_runtime"
+        with (
+            patch.dict(os.environ, clear=True),
+            patch(module + "._plugin_metadata"),
+            patch(module + "._prepare_models") as models,
+            patch("examples.gsm8k.scripts.v41_compat.stage_compat") as compat,
+        ):
+            prepare(self.root, self.config)
+        compat.assert_not_called()
+        models.assert_called_once_with(self.root, self.root.resolve(), self.root.resolve(), crop=False)
+        resolved = load_config(str(self.root / "launch.yaml"), [])
+        self.assertEqual(resolved["train"]["accelerator"]["ep"], 2)
+        self.assertEqual(resolved["train"]["accelerator"]["edp_shard"], 4)
+        self.assertNotIn("lm_head", [rule["match"] for rule in resolved["train"]["plan_overrides"]])
 
     def test_topology_and_router_constraints(self):
         self.mesh.update(dp_shard=4)

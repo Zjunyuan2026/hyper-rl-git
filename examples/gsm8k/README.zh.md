@@ -93,13 +93,26 @@ MODE=reward_fixture STEPS=3 bash "$RUN" 4 2 4 2
 组内优势中心化后，平均策略损失可能接近零。运行完成会打印 `[V41] completed reward_fixture`。
 不同运行会重新采样，严格比较不同并行配置的梯度时还需固定输入和生成序列。
 
-### 运行时文件与缓存
+### 更换模型规模和镜像
 
-两个模型目录都需要权重、配置和 tokenizer。优先使用 `ENGRAM_ASSETS` 或训练模型内的 `engram_assets.json`，
-缺省时用 Hyper-Parallel 从推理模型重建。历史绝对路径只在临时配置中替换。默认 `V41_HCPRE=torch`，
-仅在镜像已修复 HcPre premix 时使用 `V41_HCPRE=native32`。脚本只把需要适配的 4 个 Python 文件和两份模型配置
-复制到 `LOG_DIR/runtime`，通过符号链接复用其余文件。正常退出时清理临时目录，保留日志和编译缓存。
-同一日志目录一次只运行一个任务。
+上表只适用于当前 4L4E 模型。更换模型时，把 `HF_MODEL` 和 `VLLM_MODEL` 指向同一策略的两份权重目录，
+先执行 `PREFLIGHT_ONLY=1 bash "$RUN" 4 2 4 2`。检查日志里的层数、专家数、EP 和运行模式。
+预检通过仅表示配置和文件准备成功。全量模型的显存需求、算子支持和训练精度仍需在目标硬件验证。
+
+- 训练 TP 为 1 时默认 EP 为 1，否则取总卡数与路由专家数的最大公约数。可用 `EP` 和 `EDP_SHARD` 覆盖。
+  当前训练方案要求 TP 大于 1 时 EP 也大于 1。词表大小能被 TP 整除时，启动器让 Hyper-Parallel 规划词嵌入和输出层的切分。
+- 推理启用 Engram 时，哈希列数为 `engram_n_heads × (engram_max_ngram_size - 1)`。
+  DP 组共享表时列数须能被推理 TP 整除。还要满足注意力头数和分组等约束。
+- 训练配置中的 `v41_model_mode=validation_crop` 默认使用 `compat`，保留旧 A3 镜像的 HcPre、路由、加载和退出适配。
+  只有镜像已修复 HcPre premix 时才可在兼容模式下使用 `V41_HCPRE=native32`。
+- `v41_model_mode=full` 或未声明该字段时默认使用 `native`，直接使用镜像内的 vLLM 和 vLLM-Ascend。
+  已修复的镜像也可用 `V41_RUNTIME=native` 对减层模型关闭兼容补丁。若旧减层模型缺少模式字段，需先核对导出配置，
+  切换 `V41_RUNTIME` 不会改变模型的 Engram 布局。
+
+Engram 资源优先取 `ENGRAM_ASSETS`，其次取训练目录中的 `engram_assets.json`。缺省时由 Hyper-Parallel
+从推理目录的嵌套 `text_config` 重建，减层模型沿用导出的桶大小和对齐参数，全量模型使用 `released=True`。
+脚本在 `LOG_DIR/runtime` 生成临时配置并链接权重，仅 `compat` 会复制并修改 4 个镜像 Python 文件。
+正常退出后只保留日志和编译缓存。同一日志目录一次只运行一个任务。
 
 ## 50 步训练配方
 

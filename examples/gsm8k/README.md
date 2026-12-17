@@ -18,10 +18,12 @@ bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 4 2 4 2
 Arguments select trainer DP and TP followed by rollout DP and TP. Both products must equal eight for this recipe.
 The two Engram heads permit rollout TP 1 or 2. Use `PREFLIGHT_ONLY=1` to prepare files without training or
 `MODE=reload` to compare unchanged-policy outputs. The launcher reads `ENGRAM_ASSETS` or the HF model's
-`engram_assets.json`, otherwise regenerates it with Hyper-Parallel. It copies only four Python files and two model
-configs into `LOG_DIR/runtime`, links the remaining files and removes the temporary directory on exit.
-Use a separate writable `LOG_DIR` per concurrent job. The default HcPre backend is PyTorch.
-Only use `V41_HCPRE=native32` with a corrected premix kernel in the image.
+`engram_assets.json`, otherwise regenerates it with Hyper-Parallel using the checkpoint's model mode.
+For TP above one, EP defaults to the greatest common divisor of world size and routed expert count.
+The trainer's `v41_model_mode=validation_crop` selects the legacy A3 compatibility fixes. Set `V41_RUNTIME=native`
+on a corrected image to skip all four vLLM file patches. Full or unmarked checkpoints default to native execution
+and released Engram assets. Full-scale training has not been verified. Use `PREFLIGHT_ONLY=1` before changing topology.
+Use a separate writable `LOG_DIR` per concurrent job. Only use `V41_HCPRE=native32` in compatibility mode with a corrected premix kernel.
 
 ## 50-step training recipes
 
