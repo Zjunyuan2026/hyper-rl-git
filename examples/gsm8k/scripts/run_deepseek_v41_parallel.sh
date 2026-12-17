@@ -73,4 +73,4 @@ args+=("--model.weights_path=$work/hf" "--model.tokenizer_path=$work/hf"
     python -m torch.distributed.run --nproc-per-node="$world" --master-port="${MASTER_PORT:-62599}" \
         "$entry" "${args[@]}" || exit $?
     echo "[V41] completed $mode"
-} 2>&1 | tee "$log"
+} 2>&1 | grep --line-buffered -Fvx 'ninja: no work to do.' | tee "$log"
