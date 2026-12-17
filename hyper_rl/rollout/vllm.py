@@ -643,7 +643,11 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
         process_group_id = self._process.pid
         parent_running = self._process.poll() is None
         try:
-            os.killpg(process_group_id, signal.SIGTERM)
+            if parent_running and os.environ.get("HYPER_RL_VLLM_LEADER_FIRST") == "1":
+                # Let the colocated API leader release its workers before group cleanup.
+                os.kill(process_group_id, signal.SIGTERM)
+            else:
+                os.killpg(process_group_id, signal.SIGTERM)
         except ProcessLookupError as error:
             self._process = None
             if runtime_error is not None:

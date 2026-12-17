@@ -1,10 +1,6 @@
 # DeepSeek-V4.1 tiny (4L/4E, hc_mult=4, Engram) GRPO smoke — 8x Ascend 910B A3, colocated.
 #
-# Requires the V4.1 runtime prerequisites (see docs / porting checklist):
-#   - vllm-ascend hc_pre premix kernel fixes + Python row chunking patch
-#   - topk_softplus_sqrt PyTorch fallback on PYTHONPATH (sitecustomize)
-#   - HCCL port isolation for the rollout server (see server_hccl_* below)
-#
+# Use examples/gsm8k/scripts/run_deepseek_v41_parallel.sh for the portable tiny runtime.
 # train.micro_batch_size MUST stay 1: the trainer shares one compressed-key
 # stream across documents, and multi-document packing is not supported yet.
 # (Measured rollout/trainer logprob mean |diff| ~0.004 with 1 document/forward.)

@@ -4,6 +4,29 @@
 
 这里提供完整模型在 GSM8K 上的 native 与 unified 训练对照，比较 reward、耗时和吞吐。验证算子或并行改动后逐 token 的 log-prob 是否一致，请使用[两步数值验收](../consistency/README.md)。
 
+## DeepSeek V4.1 4L4E 单机八卡同步训练
+
+此示例面向 Ascend A3、Python 3.12、CANN 9.2.1、vLLM 和 vLLM-Ascend 0.30.0。
+镜像需包含项目锁定的 Hyper-Parallel wheel 与训练依赖。在仓库根目录运行，模型和数据可以只读挂载。
+
+```bash
+export HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf
+export VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm
+export TRAIN_DATA=/data/gsm8k/train.parquet
+export LOG_DIR=/output/v41
+EP=4 STEPS=3 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 4 2 4 2
+```
+
+四个参数依次为训练 DP、训练 TP、推理 DP、推理 TP。两端共用同一组设备，各自的 DP × TP 均为 8。
+当前模型有两个 Engram 头，推理 TP 选 1 或 2。训练 TP 为 1 时默认 EP 为 1，其余训练 TP 使用 EP 4。
+使用 `PREFLIGHT_ONLY=1` 可仅检查配置和准备运行文件，使用 `MODE=reload` 可对比同一策略发布前后的贪心输出。
+训练日志中的 `training/rollout_log_probs_diff_mean` 是 LogP MAE。
+
+两个模型目录都需要权重、配置和 tokenizer。优先使用 `ENGRAM_ASSETS` 或训练模型内的 `engram_assets.json`，
+缺省时用 Hyper-Parallel 从推理模型重建。历史绝对路径只在临时配置中替换。默认 `V41_HCPRE=torch`，
+仅在镜像已修复 HcPre premix 时使用 `V41_HCPRE=native32`。脚本将 vLLM 包复制到可写的
+`LOG_DIR/runtime`，正常退出时删除副本，保留日志和编译缓存。同一日志目录一次只运行一个任务。
+
 ## 50 步训练配方
 
 | 模型 | Native | Unified | 运行入口 |

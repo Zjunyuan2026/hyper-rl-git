@@ -25,12 +25,24 @@ import torch
 
 from hyper_rl.config.deepseek_v41 import validate_v41_parallel
 from hyper_rl.config.loader import load_config
+from hyper_rl.rollout.v41_tiny import topk_hash_softplus_sqrt
 from hyper_rl.weight_sync.v41_reload import v41_restored_layer, verify_sink_reload
 from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward
 
 
 class TestV41Parallel(unittest.TestCase):
     """Exercise the shipped recipe with local checkpoint metadata."""
+
+    def test_tiny_router(self):
+        logits = torch.tensor([[0., 1., 2.], [0., 1., 2.]])
+        weights = torch.empty(2, 2)
+        indices = torch.empty(2, 2, dtype=torch.int32)
+        topk_hash_softplus_sqrt(weights, indices, None, logits, True, 2., torch.tensor([8., 0., 0.]),
+                                is_padding=torch.tensor([False, True]))
+        self.assertEqual(indices.tolist(), [[0, 2], [-1, -1]])
+        selected = torch.nn.functional.softplus(logits[0, [0, 2]]).sqrt()
+        torch.testing.assert_close(weights[0], 2 * selected / selected.sum())
+        self.assertEqual(weights[1].sum().item(), 0)
 
     def test_sink_reload(self):
         model = torch.nn.Module()
