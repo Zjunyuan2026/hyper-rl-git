@@ -41,6 +41,7 @@ from hyper_rl.workers.engine.model import (
     NATIVE_DEEPSEEK_V4_ARCHITECTURE,
     UNIFIED_MODEL_ARCHITECTURES,
 )
+from hyper_rl.weight_sync.v41_reload import verify_sink_reload
 from hyper_rl.weight_sync.model_adapter import rollout_tensor_descriptions
 from hyper_rl.weight_sync.packed_weight import unpack_packed_weights
 from hyper_rl.weight_sync.vllm_client import KEEP_SCHEDULER_PAUSED_TAG
@@ -503,6 +504,7 @@ def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list
 
     if not getattr(worker, "_rl_layerwise_reload", False):
         worker._rl_expected_weights = _deepseek_v41_expected_checkpoint_names(worker, model)
+        worker._rl_v41_sinks = {}
         worker._rl_received_weights = set()
         with torch.device(worker.device):
             initialize_layerwise_reload(model)
@@ -516,6 +518,8 @@ def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list
             raise ValueError(f"Duplicate DeepSeek-V4.1 checkpoint weight {name!r}")
         # Layerwise loaders may retain inputs until the other fused projections arrive.
         # Own their storage before acknowledging and releasing the IPC producer buffer.
+        if name.endswith(".self_attn.attn_sink") and NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+            worker._rl_v41_sinks[name] = weight.clone()
         loaded = model.load_weights([(name, weight.clone())])
         if not loaded:
             raise RuntimeError(f"DeepSeek-V4.1 loader did not accept local weight {name!r}")
@@ -562,8 +566,10 @@ def _finalize_moe_checkpoint_reload(worker: Any) -> None:
     missing = worker._rl_expected_weights - worker._rl_received_weights
     if missing:
         raise RuntimeError(f"MoE checkpoint update is incomplete: missing={sorted(missing)}")
-    with torch.device(worker.device):
-        finalize_layerwise_reload(worker.model_runner.get_model(), worker.model_config)
+    model = worker.model_runner.get_model()
+    with verify_sink_reload(model, getattr(worker, "_rl_v41_sinks", {})):
+        with torch.device(worker.device):
+            finalize_layerwise_reload(model, worker.model_config)
     torch.npu.current_stream().synchronize()
 
 
@@ -630,6 +636,7 @@ def _clear_pending_update(worker: Any) -> None:
     """Reset the pending version before a new update starts."""
     worker._rl_pending_policy_version = None
     worker._rl_layerwise_reload = False
+    worker._rl_v41_sinks = {}
     worker._rl_expected_weights = set()
     worker._rl_received_weights = set()
 

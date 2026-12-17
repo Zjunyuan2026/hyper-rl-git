@@ -65,6 +65,25 @@ def _chunk_hc_pre(model: Path) -> None:
     print("[V41] private HcPre chunk_rows=32", flush=True)
 
 
+def _patch_reload_fallback(path: Path) -> None:
+    """Inspect the restored keys before reporting a missing layer in the private vLLM copy."""
+    source = path.read_text(encoding="utf-8")
+    warning = '                logger.warning("%s: Failed to load weights", layer.__class__.__name__)'
+    restore = "            _place_kernel_tensors(layer, info)"
+    guard = "            if info.load_numel_total > 0:"
+    index = source.find(warning + "\n" + restore)
+    start = source.rfind("\n", 0, index - 1) + 1
+    if source.count(warning + "\n" + restore) != 1 or not source.startswith(guard, start):
+        raise RuntimeError(f"Unexpected vLLM layerwise reload implementation in {path}")
+    end = index + len(warning) + 1 + len(restore)
+    replacement = restore + """
+            if info.load_numel_total > 0:
+                from hyper_rl.weight_sync.v41_reload import v41_restored_layer
+                if not v41_restored_layer(layer):
+                    logger.warning("%s: Failed to load weights", layer.__class__.__name__)"""
+    path.write_text(source[:start] + replacement + source[end:], encoding="utf-8")
+
+
 def _stage_packages(dest: Path, runtime: dict) -> None:
     """Copy regular files, including native libraries, without links back to the installation."""
     for name in ("vllm", "vllm_ascend"):
@@ -77,6 +96,7 @@ def _stage_packages(dest: Path, runtime: dict) -> None:
     engine = dest / "vllm/v1/engine/async_llm.py"
     engine.write_text(runtime["patch_async_shutdown"](engine.read_text()))
     _chunk_hc_pre(dest / "vllm_ascend/models/deepseek_v41/model.py")
+    _patch_reload_fallback(dest / "vllm/model_executor/model_loader/reload/layerwise.py")
     vendor = dest / "vllm_ascend" / _VENDOR
     stage = runtime["STAGE"]
     header = stage / "custom_transformer_impl/ascendc/hc_pre/hc_pre_m_k_split_core.h"

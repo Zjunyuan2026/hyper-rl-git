@@ -49,6 +49,12 @@ class TestA3Launcher(unittest.TestCase):
             root = Path(tmp).resolve()
             private = root / "deps"
             engine = Path("vllm/v1/engine/async_llm.py")
+            reload_file = Path("vllm/model_executor/model_loader/reload/layerwise.py")
+            (root / reload_file).parent.mkdir(parents=True)
+            (root / reload_file).write_text(
+                "            if info.load_numel_total > 0:  # type: ignore[operator]\n"
+                '                logger.warning("%s: Failed to load weights", layer.__class__.__name__)\n'
+                "            _place_kernel_tensors(layer, info)\n")
             model = Path("vllm_ascend/models/deepseek_v41/model.py")
             (root / model).parent.mkdir(parents=True)
             (root / model).write_text(
@@ -70,6 +76,8 @@ class TestA3Launcher(unittest.TestCase):
             self.assertEqual((root / original).read_text(), "old")
             self.assertEqual((private / engine).read_text(), "old-patched")
             self.assertEqual((private / original).read_text(), fixed)
+            self.assertNotIn("v41_restored_layer", (root / reload_file).read_text())
+            self.assertIn("v41_restored_layer", (private / reload_file).read_text())
             self.assertNotIn("_hc_pre_native", (root / model).read_text())
             self.assertIn("_hc_pre_native", (private / model).read_text())
             with patch.object(importlib.metadata, "entry_points", return_value=()):

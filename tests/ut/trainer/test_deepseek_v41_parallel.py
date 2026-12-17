@@ -14,20 +14,46 @@
 # ============================================================================
 """CPU checks for independent V4.1 meshes and single-document TP alignment."""
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from hyper_rl.config.deepseek_v41 import validate_v41_parallel
 from hyper_rl.config.loader import load_config
+from hyper_rl.weight_sync.v41_reload import v41_restored_layer, verify_sink_reload
 from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward
 
 
 class TestV41Parallel(unittest.TestCase):
     """Exercise the shipped recipe with local checkpoint metadata."""
+
+    def test_sink_reload(self):
+        model = torch.nn.Module()
+        model.self_attn = torch.nn.Module()
+        model.self_attn.kernel = type("AscendDeepseekSparseAttention", (torch.nn.Module,), {})()
+        cache = type("ComplexExpRotaryEmbedding", (torch.nn.Module,), {})()
+        cache.register_buffer("full_rope_cos", torch.ones(1))
+        source = {"self_attn.attn_sink": torch.arange(8.0)}
+        tp = SimpleNamespace(get_tp_group=lambda: SimpleNamespace(rank_in_group=1, world_size=2))
+        with patch.dict(sys.modules, {"vllm.distributed": tp}):
+            with verify_sink_reload(model, source):
+                for layer in model.self_attn.modules():
+                    layer.attn_sink = torch.nn.Parameter(torch.zeros(4))
+                    self.assertTrue(v41_restored_layer(layer))
+                self.assertTrue(v41_restored_layer(cache))
+                cache.weight = torch.nn.Parameter(torch.ones(1))
+                self.assertFalse(v41_restored_layer(cache))
+            for layer in model.self_attn.modules():
+                torch.testing.assert_close(layer.attn_sink, torch.arange(4.0, 8.0))
+                self.assertFalse(v41_restored_layer(layer))
+            source["self_attn.attn_sink"][4] = float("nan")
+            with self.assertRaisesRegex(RuntimeError, "Non-finite"), verify_sink_reload(model, source):
+                pass
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
