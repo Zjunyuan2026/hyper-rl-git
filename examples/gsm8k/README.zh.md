@@ -24,8 +24,9 @@ EP=4 STEPS=3 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 4 2 4 2
 
 两个模型目录都需要权重、配置和 tokenizer。优先使用 `ENGRAM_ASSETS` 或训练模型内的 `engram_assets.json`，
 缺省时用 Hyper-Parallel 从推理模型重建。历史绝对路径只在临时配置中替换。默认 `V41_HCPRE=torch`，
-仅在镜像已修复 HcPre premix 时使用 `V41_HCPRE=native32`。脚本将 vLLM 包复制到可写的
-`LOG_DIR/runtime`，正常退出时删除副本，保留日志和编译缓存。同一日志目录一次只运行一个任务。
+仅在镜像已修复 HcPre premix 时使用 `V41_HCPRE=native32`。脚本只把需要适配的 4 个 Python 文件和两份模型配置
+复制到 `LOG_DIR/runtime`，通过符号链接复用其余文件。正常退出时清理临时目录，保留日志和编译缓存。
+同一日志目录一次只运行一个任务。
 
 ## 50 步训练配方
 

@@ -13,14 +13,13 @@ for n in "$@" "$prompts" "$steps"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive integer, got $n" >&2; exit 2; }
 done
 world=$((dp * tp))
-if ((world <= 1 || world != rdp * rtp || prompts % dp)); then
-    echo "Require train DP*TP = rollout DP*TP > 1 and GLOBAL_PROMPTS divisible by train DP" >&2
+if ((world <= 1 || prompts % dp)); then
+    echo "Require train DP*TP > 1 and GLOBAL_PROMPTS divisible by train DP" >&2
     exit 2
 fi
 ep=${EP:-$((tp > 1 ? 4 : 1))}
-[[ $ep =~ ^[1-9][0-9]*$ ]] && ((world % ep == 0)) || { echo "EP must divide world size" >&2; exit 2; }
+[[ $ep =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive EP" >&2; exit 2; }
 edp=${EDP_SHARD:-$((ep > 1 ? world / ep : 1))}
-[[ $edp =~ ^[1-9][0-9]*$ ]] && ((world % (ep * edp) == 0)) || { echo "Invalid EDP_SHARD" >&2; exit 2; }
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 $((world - 1)))}
 IFS=, read -ra devices <<< "$ASCEND_RT_VISIBLE_DEVICES"
 [[ ${#devices[@]} == "$world" ]] || { echo "Expected $world visible NPUs" >&2; exit 2; }
@@ -34,15 +33,10 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_HOST_IP=127.0.0.1 GLOO_SOCKET_IFN
 export VLLM_ASCEND_ENABLE_NZ=0 VLLM_BATCH_INVARIANT=0 TASK_QUEUE_ENABLE=2 HCCL_DETERMINISTIC=true
 export HCCL_IF_BASE_PORT=62600 HCCL_NPU_SOCKET_PORT_RANGE=62600-62799
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false VLLM_NO_USAGE_STATS=1
-export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4} PYTHONDONTWRITEBYTECODE=1
-export V41_HCPRE=${V41_HCPRE:-torch}
-export HYPER_RL_VLLM_LEADER_FIRST=1
-case $V41_HCPRE in
-    torch|native32) ;;
-    *) echo "Expected V41_HCPRE=torch or native32" >&2; exit 2 ;;
-esac
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4} PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+export HYPER_RL_VLLM_LEADER_FIRST=1 V41_HCPRE=${V41_HCPRE:-torch}
+[[ $V41_HCPRE == torch || $V41_HCPRE == native32 ]] || { echo "Invalid V41_HCPRE" >&2; exit 2; }
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONUNBUFFERED=1
 mode=${MODE:-train}
 case $mode in
     train) entry=scripts/train_rl.py ;;
@@ -60,7 +54,7 @@ rollout=${VLLM_MODEL:-/models/DeepSeek-V41-tiny-4L-4E-vllm}
 data=${TRAIN_DATA:-/data/gsm8k/train.parquet}
 logs=${LOG_DIR:-output/deepseek_v41}
 mkdir -p "$logs"
-logs=$(cd "$logs" && pwd)
+logs=$(cd "$logs" && pwd -P)
 # Keep compiler include paths stable across runs. Never reuse an interrupted run's files.
 work="$logs/runtime"
 (umask 077 && mkdir "$work") || { echo "Cannot create $work. Check active jobs or choose a new LOG_DIR." >&2; exit 1; }

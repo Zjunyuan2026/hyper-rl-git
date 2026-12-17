@@ -18,8 +18,9 @@ bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 4 2 4 2
 Arguments select trainer DP and TP followed by rollout DP and TP. Both products must equal eight for this recipe.
 The two Engram heads permit rollout TP 1 or 2. Use `PREFLIGHT_ONLY=1` to prepare files without training or
 `MODE=reload` to compare unchanged-policy outputs. The launcher reads `ENGRAM_ASSETS` or the HF model's
-`engram_assets.json`, otherwise regenerates it with Hyper-Parallel. It removes temporary package and model views
-on exit. Use a separate writable `LOG_DIR` per concurrent job. The default HcPre backend is PyTorch.
+`engram_assets.json`, otherwise regenerates it with Hyper-Parallel. It copies only four Python files and two model
+configs into `LOG_DIR/runtime`, links the remaining files and removes the temporary directory on exit.
+Use a separate writable `LOG_DIR` per concurrent job. The default HcPre backend is PyTorch.
 Only use `V41_HCPRE=native32` with a corrected premix kernel in the image.
 
 ## 50-step training recipes

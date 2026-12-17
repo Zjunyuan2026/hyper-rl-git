@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tomllib
@@ -27,60 +28,65 @@ from hyper_rl.config.deepseek_v41 import validate_v41_parallel
 from hyper_rl.config.loader import load_config
 
 
-def _model_view(source: Path, target: Path, assets: Path, metadata: dict) -> None:
-    config = json.loads((source / "config.json").read_text())
-    text = config.get("text_config", config)
-    if text["num_hidden_layers"] != 4 or text["n_routed_experts"] != 4 or text["hc_mult"] != 4:
-        raise ValueError(f"Expected a DeepSeek V4.1 4L/4E checkpoint in {source}")
-    if (metadata["layer_ids"] != text["v41_engram_layer_ids"]
-            or metadata["num_embeddings"] != text["v41_engram_num_embeddings"]):
-        raise ValueError(f"Engram assets do not match {source}")
-    text["v41_engram_assets_path"] = str(assets)
+def _view(source: Path, target: Path, *files: str) -> list[Path]:
+    """Copy editable files first, then link unchanged siblings and subtrees."""
+    if target.is_relative_to(source):
+        raise ValueError(f"Choose a log directory outside {source}")
     target.mkdir()
-    for item in source.iterdir():
-        if item.name != "config.json":
-            (target / item.name).symlink_to(item, target_is_directory=item.is_dir())
-    (target / "config.json").write_text(json.dumps(config))
+    for name in files:
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target / name)
+    for directory, _, _ in list(os.walk(target)):
+        parent = Path(directory)
+        for item in (source / parent.relative_to(target)).iterdir():
+            link = parent / item.name
+            if item.name != "__pycache__" and not link.exists():
+                link.symlink_to(item, target_is_directory=item.is_dir())
+    return [target / name for name in files]
 
 
-def _prepare_models(root: Path, hf: Path, rollout: Path) -> None:
-    for path in (hf, rollout):
-        if not (path / "tokenizer.json").is_file() or not any(path.glob("*.safetensors")):
-            raise ValueError(f"Expected tokenizer and safetensors in {path}")
-        if root.is_relative_to(path):
-            raise ValueError("Choose a log directory outside the model directories")
+def _prepare_models(root: Path, hf: Path, rollout: Path) -> int:
+    """Link checkpoints read-only and redirect both configs to the same Engram data."""
     assets = Path(os.environ.get("ENGRAM_ASSETS") or hf / "engram_assets.json").resolve()
+    spec = json.loads((rollout / "config.json").read_text())["text_config"]
     if not assets.is_file() and not os.environ.get("ENGRAM_ASSETS"):
         from hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets import prepare_deepseek_v41_assets
 
-        text = json.loads((rollout / "config.json").read_text())["text_config"]
-        assets = root / "engram_assets.json"
         # The exported rollout checkpoint already has the reduced head width.
-        prepare_deepseek_v41_assets(rollout, assets, parameter_divisor=1,
-                                    bucket_base=text["v41_engram_bucket_base"],
-                                    table_pad_multiple=text["v41_engram_table_pad_multiple"])
+        assets = root / "engram_assets.json"
+        prepare_deepseek_v41_assets(rollout, assets, parameter_divisor=1, bucket_base=spec["v41_engram_bucket_base"],
+                                    table_pad_multiple=spec["v41_engram_table_pad_multiple"])
     metadata = json.loads(assets.read_text())
-    _model_view(hf, root / "hf", assets, metadata)
-    _model_view(rollout, root / "rollout", assets, metadata)
+    for role, path in (("hf", hf), ("rollout", rollout)):
+        if not (path / "tokenizer.json").is_file() or not any(path.glob("*.safetensors")):
+            raise ValueError(f"Expected a separate {role} checkpoint with tokenizer and safetensors in {path}")
+        config_path, = _view(path, root / role, "config.json")
+        config = json.loads(config_path.read_text())
+        text = config.get("text_config", config)
+        if (text["num_hidden_layers"], text["n_routed_experts"], text["hc_mult"]) != (4, 4, 4):
+            raise ValueError(f"Expected a DeepSeek V4.1 4L/4E checkpoint in {path}")
+        if (metadata["layer_ids"] != text["v41_engram_layer_ids"]
+                or metadata["num_embeddings"] != text["v41_engram_num_embeddings"]):
+            raise ValueError(f"Engram assets do not match {path}")
+        text["v41_engram_assets_path"] = str(assets)
+        config_path.write_text(json.dumps(config))
+    return spec["engram_n_heads"]
 
 
 def _patch_reload_fallback(path: Path) -> None:
     """Inspect the restored keys before reporting a missing layer in the private vLLM copy."""
     source = path.read_text(encoding="utf-8")
-    warning = '                logger.warning("%s: Failed to load weights", layer.__class__.__name__)'
-    restore = "            _place_kernel_tensors(layer, info)"
-    guard = "            if info.load_numel_total > 0:"
-    index = source.find(warning + "\n" + restore)
-    start = source.rfind("\n", 0, index - 1) + 1
-    if source.count(warning + "\n" + restore) != 1 or not source.startswith(guard, start):
-        raise RuntimeError(f"Unexpected vLLM layerwise reload implementation in {path}")
-    end = index + len(warning) + 1 + len(restore)
-    replacement = restore + """
+    pattern = (r"^            if info\.load_numel_total > 0:[^\n]*\n"
+               r'                logger\.warning\("%s: Failed to load weights", layer\.__class__\.__name__\)\n'
+               r"            _place_kernel_tensors\(layer, info\)$")
+    patched, count = re.subn(pattern, """            _place_kernel_tensors(layer, info)
             if info.load_numel_total > 0:
                 from hyper_rl.weight_sync.v41_reload import v41_restored_layer
                 if not v41_restored_layer(layer):
-                    logger.warning("%s: Failed to load weights", layer.__class__.__name__)"""
-    path.write_text(source[:start] + replacement + source[end:], encoding="utf-8")
+                    logger.warning("%s: Failed to load weights", layer.__class__.__name__)""", source, flags=re.MULTILINE)
+    if count != 1:
+        raise RuntimeError(f"Unexpected vLLM layerwise reload implementation in {path}")
+    path.write_text(patched, encoding="utf-8")
 
 
 def _plugin_metadata(dest: Path, repo: Path) -> None:
@@ -117,20 +123,20 @@ def _shutdown_order(path: Path) -> None:
     path.write_text("".join(lines))
 
 
+def _package(root: Path, name: str, *files: str) -> list[Path]:
+    spec = importlib.util.find_spec(name)
+    if not spec or not spec.origin or not spec.submodule_search_locations:
+        raise ImportError(f"Image is missing package {name}")
+    return _view(Path(spec.origin).resolve().parent, root / name, *files)
+
+
 def _stage(root: Path) -> None:
-    for name in ("vllm", "vllm_ascend"):
-        spec = importlib.util.find_spec(name)
-        if not spec or not spec.origin:
-            raise ImportError(f"Image is missing {name}")
-        source = Path(spec.origin).resolve().parent
-        if source.name != name or root.is_relative_to(source):
-            raise ValueError(f"Invalid package path {source}")
-        shutil.copytree(source, root / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     _plugin_metadata(root, Path(__file__).resolve().parents[3])
-    _shutdown_order(root / "vllm/v1/engine/async_llm.py")
-    _patch_reload_fallback(root / "vllm/model_executor/model_loader/reload/layerwise.py")
-    ops = root / "vllm/_custom_ops.py"
-    decoder = root / "vllm_ascend/models/deepseek_v41/model.py"
+    engine, reload_path, ops = _package(root, "vllm", "v1/engine/async_llm.py",
+                                        "model_executor/model_loader/reload/layerwise.py", "_custom_ops.py")
+    decoder, = _package(root, "vllm_ascend", "models/deepseek_v41/model.py")
+    _shutdown_order(engine)
+    _patch_reload_fallback(reload_path)
     if "class DeepseekV41DecoderLayer(" not in decoder.read_text():
         raise RuntimeError("Expected vLLM-Ascend 0.30 with the V4.1 decoder")
     ops.write_text(ops.read_text() + "\nfrom hyper_rl.rollout.v41_tiny import topk_hash_softplus_sqrt\n")
@@ -140,12 +146,11 @@ def _stage(root: Path) -> None:
 
 if __name__ == "__main__":
     work = Path(sys.argv[1]).resolve()
-    _prepare_models(work, Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
+    heads = _prepare_models(work, Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     cfg = load_config(sys.argv[4], sys.argv[5:])
     validate_v41_parallel(cfg, cfg["model"]["weights_path"])
     if not Path(cfg["data"]["train_path"]).is_file():
         raise FileNotFoundError(cfg["data"]["train_path"])
-    heads = json.loads((work / "rollout/config.json").read_text())["text_config"]["engram_n_heads"]
     if heads % cfg["rollout"]["vllm"]["tensor_parallel_size"]:
         raise ValueError(f"Rollout TP must divide the {heads} Engram heads for this recipe")
     _stage(work)
