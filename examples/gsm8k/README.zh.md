@@ -76,6 +76,23 @@ grep -E 'rollout_log_probs_diff_mean|Failed to load weights|Traceback|\[V41\] co
 MODE=reload bash "$RUN" 4 2 4 2
 ```
 
+### 用人工奖励验证非零 Advantage（仅测试）
+
+若减层模型的回答全部得零分，可在同一终端中单独运行以下测试。请勿将该模式用于正式训练或评估解题能力。
+
+```bash
+MODE=reward_fixture STEPS=3 bash "$RUN" 4 2 4 2
+```
+
+每个提示仍由 vLLM 生成 4 条回答。[测试环境](../../tests/st/_deepseek_v41_reward_fixture.py) 按提示内的采样编号 0、1、2、3 分配同值奖励，与回答返回顺序无关。GRPO 使用人工奖励计算优势，`reward/accuracy` 仍记录真实答题正确率。
+默认 `MODE=train` 使用原始 GSM8K 奖励。
+
+脚本启用训练框架的学习检查，要求全局奖励有差异、梯度范数大于零、策略版本与步数一致。
+查看 `$LOG_DIR/reward_fixture_*.log`，确认每步 `reward/mean=1.5`、`reward/zero_std_groups=0`、
+`train/advantage_min < 0 < train/advantage_max`，且 `train/gradient_norm` 有限并大于零。
+组内优势中心化后，平均策略损失可能接近零。运行完成会打印 `[V41] completed reward_fixture`。
+不同运行会重新采样，严格比较不同并行配置的梯度时还需固定输入和生成序列。
+
 ### 运行时文件与缓存
 
 两个模型目录都需要权重、配置和 tokenizer。优先使用 `ENGRAM_ASSETS` 或训练模型内的 `engram_assets.json`，

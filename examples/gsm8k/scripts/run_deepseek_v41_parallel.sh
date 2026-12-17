@@ -38,17 +38,23 @@ export HYPER_RL_VLLM_LEADER_FIRST=1 V41_HCPRE=${V41_HCPRE:-torch}
 [[ $V41_HCPRE == torch || $V41_HCPRE == native32 ]] || { echo "Invalid V41_HCPRE" >&2; exit 2; }
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 mode=${MODE:-train}
-case $mode in
-    train) entry=scripts/train_rl.py ;;
-    reload) entry=tests/st/_deepseek_v41_reload.py ;;
-    *) echo "MODE must be train or reload" >&2; exit 2 ;;
-esac
 config=examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml
 args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp"
     "--train.accelerator.ep=$ep" "--train.accelerator.edp_shard=$edp"
     "--rollout.vllm.data_parallel_size=$rdp" "--rollout.vllm.tensor_parallel_size=$rtp"
     "--train.prompt_batch_size=$((prompts / dp))" "--train.response_mini_batch_size=$((prompts / dp * 4))"
     "--train.max_steps=$steps" --evaluation.enabled=false --logging.log_samples=0)
+entry=scripts/train_rl.py
+case $mode in
+    train) ;;
+    reload) entry=tests/st/_deepseek_v41_reload.py ;;
+    reward_fixture)
+        args+=(--agentic.module_path=tests.st._deepseek_v41_reward_fixture
+               --agentic.environment=v41_reward_fixture --rollout.num_return_sequences=4
+               --train.learning_gate.enabled=true --train.learning_gate.require_mixed_rewards=true)
+        ;;
+    *) echo "MODE must be train, reload or reward_fixture" >&2; exit 2 ;;
+esac
 hf=${HF_MODEL:-/models/DeepSeek-V41-tiny-4L-4E-hf}
 rollout=${VLLM_MODEL:-/models/DeepSeek-V41-tiny-4L-4E-vllm}
 data=${TRAIN_DATA:-/data/gsm8k/train.parquet}
@@ -66,6 +72,9 @@ args+=("--model.weights_path=$work/hf" "--model.tokenizer_path=$work/hf"
 {
     echo "[V41] $mode devices=$ASCEND_RT_VISIBLE_DEVICES train=$dp*$tp ep=$ep rollout=$rdp*$rtp hc_pre=$V41_HCPRE"
     echo "[V41] prompts=$prompts steps=$steps log=$log"
+    if [[ $mode == reward_fixture ]]; then
+        echo "[V41] TEST ONLY: synthetic rewards [0, 1, 2, 3] per prompt, independent of answer correctness"
+    fi
     python examples/gsm8k/scripts/v41_runtime.py "$work" "$hf" "$rollout" "${args[@]}" || exit $?
     if [[ ${PREFLIGHT_ONLY:-0} == 1 ]]; then exit 0; fi
     export PYTHONPATH="$work:$PYTHONPATH"
