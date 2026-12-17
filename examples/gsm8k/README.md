@@ -4,6 +4,27 @@
 
 Use the paired native and unified runs to compare GSM8K reward, step time and rollout throughput with full models. To check sampled-token log-probability equality after an operator or parallelism change, use the [two-step consistency checks](../consistency/README.md).
 
+## DeepSeek V4.1 tiny on eight Ascend A3 devices
+
+Use a Python 3.12 image with CANN 9.2.1, vLLM and vLLM-Ascend 0.30.0, the pinned Hyper-Parallel wheel and training dependencies.
+Mount both 4L4E checkpoints with their tokenizers and the GSM8K parquet file. Only the output directory needs write access.
+
+```bash
+HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm \
+TRAIN_DATA=/data/gsm8k/train.parquet LOG_DIR=/output/deepseek_v41 EP=4 STEPS=3 \
+bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 4 2 4 2
+```
+
+Arguments select trainer DP and TP followed by rollout DP and TP. Both products must equal eight for this recipe.
+The two Engram heads permit rollout TP 1 or 2. Use `PREFLIGHT_ONLY=1` to prepare files without training or
+`MODE=reload` to compare unchanged-policy outputs. The launcher reads `ENGRAM_ASSETS` or the HF model's
+`engram_assets.json`, otherwise regenerates it with Hyper-Parallel using the checkpoint's model mode.
+For TP above one, EP defaults to the greatest common divisor of world size and routed expert count.
+The trainer's `v41_model_mode=validation_crop` selects the legacy A3 compatibility fixes. Set `DEEPSEEK_V41_RUNTIME=native`
+on a corrected image to skip all four vLLM file patches. Full or unmarked checkpoints default to native execution
+and released Engram assets. Full-scale training has not been verified. Use `PREFLIGHT_ONLY=1` before changing topology.
+Use a separate writable `LOG_DIR` per concurrent job. Only use `DEEPSEEK_V41_HCPRE=native32` in compatibility mode with a corrected premix kernel.
+
 ## 50-step training recipes
 
 | Model | Native | Unified | Launcher |

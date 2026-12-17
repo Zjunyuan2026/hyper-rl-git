@@ -80,6 +80,7 @@ class TargetPreparer:
             summarize_training_diagnostics(
                 experience,
                 None if recompute_anchor and rollout.rollout_log_probs is None else actor_log_probs,
+                self.experience_preparer.dp_group_info,
             )
             if collect_diagnostics or has_teacher else {}
         )
